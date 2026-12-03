@@ -1,0 +1,77 @@
+"""MongoDB storage for OCR results and their background metadata state."""
+
+from datetime import datetime, timezone
+from functools import lru_cache
+
+from bson import BSON, ObjectId
+from bson.codec_options import CodecOptions
+from pymongo import IndexModel
+from pymongo.errors import DocumentTooLarge, OperationFailure
+from pymongo.write_concern import WriteConcern
+
+from config.database import get_mongo_client
+from services.ocr.schemas import MetadataStatus, OCRResultResponse, OCRUploadResponse
+
+_MAX_BSON_SIZE = 16 * 1024 * 1024
+METADATA_SIZE_ERROR = "Metadata exceeds MongoDB's document size limit."
+
+
+def _collection():
+    return get_mongo_client()["Igwa"].get_collection(
+        "ocr_documents", codec_options=CodecOptions(tz_aware=True), write_concern=WriteConcern(w="majority")
+    )
+
+
+@lru_cache(maxsize=1)
+def _ensure_indexes(collection):
+    collection.create_indexes([
+        IndexModel("document_id", unique=True),
+        IndexModel("job_id"),
+        IndexModel("user_id", partialFilterExpression={"user_id": {"$type": "string"}}),
+    ])
+
+
+def prepare_collection():
+    collection = _collection()
+    _ensure_indexes(collection)
+    return collection
+
+
+def insert(response: OCRUploadResponse, created_at: datetime, updated_at: datetime, *, user_id: str, session=None) -> None:
+    document = response.model_dump(mode="json")
+    document.update(user_id=user_id, created_at=created_at, updated_at=updated_at)
+    # Include the BSON overhead of the ObjectId PyMongo will add during insert.
+    size = len(BSON.encode({"_id": ObjectId(), **document}))
+    if response.metadata_status == MetadataStatus.PENDING:
+        # Leave room to replace the BSON null with a terminal error string.
+        size += len(METADATA_SIZE_ERROR.encode("utf-8")) + 5
+    if size > _MAX_BSON_SIZE:
+        raise DocumentTooLarge("OCR result exceeds MongoDB's document size limit")
+    collection = _collection() if session is not None else prepare_collection()
+    collection.insert_one(document, session=session)
+
+
+def find(field: str, identifier: str, *, user_id: str) -> OCRResultResponse | None:
+    document = _collection().find_one({field: identifier, "user_id": user_id})
+    return OCRResultResponse.model_validate(document) if document is not None else None
+
+
+def update_metadata(
+    document_id: str, *, user_id: str, conversation_id: str | None = None, session=None, **changes: object
+) -> bool:
+    changes["updated_at"] = datetime.now(timezone.utc)
+    if changes["metadata_status"] == MetadataStatus.PROCESSING:
+        current_status = {"$in": [MetadataStatus.PENDING, MetadataStatus.FAILED]}
+    else:
+        current_status = MetadataStatus.PROCESSING
+    try:
+        result = _collection().update_one(
+            {"document_id": document_id, "user_id": user_id, "conversation_id": conversation_id,
+             "metadata_status": current_status},
+            {"$set": changes}, session=session,
+        )
+    except OperationFailure as exc:
+        if exc.code in (10334, 17419):
+            raise DocumentTooLarge("Updated OCR result exceeds MongoDB's document size limit") from None
+        raise
+    return result.matched_count == 1

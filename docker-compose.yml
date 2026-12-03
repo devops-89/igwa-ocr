@@ -1,0 +1,21 @@
+version: "3.8"
+
+services:
+  igwa-diary:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: igwa_case_diary
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8000
+      - LLM_PROVIDER=gemini
+      # Pass your LLM API Key here or through a .env file:
+      # - LLM_API_KEY=${LLM_API_KEY}
+    env_file:
+      - .env
+    volumes:
+      - ./output:/app/output
