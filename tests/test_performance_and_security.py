@@ -18,7 +18,7 @@ def local_origin(monkeypatch):
 def test_cors_headers_present(client):
     """Verify CORS headers are returned for preflight and standard requests."""
     response = client.options(
-        "/python/api/v1/chat",
+        "/python/chat/",
         headers={
             "Origin": "http://localhost:8501",
             "Access-Control-Request-Method": "POST",
@@ -30,7 +30,7 @@ def test_cors_headers_present(client):
 
 def test_cors_does_not_use_wildcard(client):
     response = client.options(
-        "/python/api/v1/chat",
+        "/python/chat/",
         headers={
             "Origin": "https://attacker.example",
             "Access-Control-Request-Method": "POST",
@@ -111,7 +111,7 @@ def test_unescaped_newlines_in_json_are_sanitized(legacy_client):
         b'}'
     )
     response = legacy_client.post(
-        "/python/api/v1/chat",
+        "/python/chat/",
         content=raw_payload,
         headers={"Content-Type": "application/json"},
     )

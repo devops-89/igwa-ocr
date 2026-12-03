@@ -14,18 +14,18 @@ from backend.service import APIError
 from tests.conftest import FakeRag
 from tests.test_chat_history import LEGAL_Q, hc, mongo, users  # noqa: F401 (fixtures)
 
-BASE = "/python/api"
-CHAT_PATHS = [f"{BASE}/v1/chat", f"{BASE}/chat"]
+BASE = "/python/chat"
+CHAT_PATHS = [f"{BASE}/"]
 
 
 @pytest.mark.parametrize("path", CHAT_PATHS)
-def test_new_chat_and_cross_route_continuation(hc, mongo, path):
+def test_new_chat_and_continuation(hc, mongo, path):
     first = hc.post(path, headers=hc.alice, json={
         "query": LEGAL_Q, "conversation_id": None, "source": "Private FIR context for conversation one",
     }).json()
     cid = first["conversation_id"]
     assert first["answer"]
-    alternate = next(other for other in CHAT_PATHS if other != path)
+    alternate = path
     continued = hc.post(alternate, headers=hc.alice, json={"query": "What comes next?", "conversation_id": cid})
     assert continued.status_code == 200 and continued.json()["conversation_id"] == cid
     assert "Private FIR context for conversation one" in FakeRag.last["scenario"]
@@ -82,7 +82,7 @@ def test_failure_exposes_id_and_retry_repairs_count_without_model_reexecution(hc
     cid = response.json()["conversation_id"]
     assert hc.get(f"{BASE}/conversations/{cid}", headers=hc.alice).json()["data"]["message_count"] == 2
     FakeRag.last = None
-    replay = hc.post(CHAT_PATHS[1], json={**payload, "conversation_id": cid}, headers=hc.alice).json()
+    replay = hc.post(CHAT_PATHS[0], json={**payload, "conversation_id": cid}, headers=hc.alice).json()
     assert replay["replayed"] and replay["conversation_id"] == cid and FakeRag.last is None
     assert mongo["conversations"].find_one({"_id": ObjectId(cid)})["message_count"] == 2
 
@@ -96,9 +96,9 @@ def test_model_failure_id_and_unmodified_request_recovery(hc, monkeypatch):
         failure = hc.post(CHAT_PATHS[0], json=body, headers=hc.alice)
     assert failure.status_code == 502
     cid = failure.json()["conversation_id"]
-    result = hc.post(CHAT_PATHS[1], json=body, headers=hc.alice).json()
+    result = hc.post(CHAT_PATHS[0], json=body, headers=hc.alice).json()
     assert result["conversation_id"] == cid
-    changed = hc.post(CHAT_PATHS[1], headers=hc.alice, json={**body, "source": "changed case facts"})
+    changed = hc.post(CHAT_PATHS[0], headers=hc.alice, json={**body, "source": "changed case facts"})
     assert changed.status_code == 409
     assert hc.delete(f"{BASE}/conversations/{cid}", headers=hc.alice).status_code == 200
     assert hc.post(CHAT_PATHS[0], json=body, headers=hc.alice).status_code == 404
@@ -113,11 +113,11 @@ def test_authorized_late_association_preserves_existing_links(hc, mongo):
     second_document = mongo["evidences"].insert_one({"caseId": str(case_a)}).inserted_id
     cid = hc.post(CHAT_PATHS[0], headers=hc.alice, json={"query": LEGAL_Q}).json()["conversation_id"]
     payload = {"query": LEGAL_Q, "conversation_id": cid}
-    assert hc.post(CHAT_PATHS[1], headers=hc.alice, json={**payload, "case_id": str(private_case)}).status_code == 404
-    assert hc.post(CHAT_PATHS[1], headers=hc.alice, json={**payload, "case_id": str(case_a)}).status_code == 200
+    assert hc.post(CHAT_PATHS[0], headers=hc.alice, json={**payload, "case_id": str(private_case)}).status_code == 404
+    assert hc.post(CHAT_PATHS[0], headers=hc.alice, json={**payload, "case_id": str(case_a)}).status_code == 200
     assert hc.post(CHAT_PATHS[0], headers=hc.alice, json={**payload, "document_id": str(document)}).status_code == 200
     assert hc.post(CHAT_PATHS[0], headers=hc.alice, json={**payload, "document_id": str(second_document)}).status_code == 409
-    assert hc.post(CHAT_PATHS[1], headers=hc.alice, json={**payload, "case_id": str(case_b)}).status_code == 409
+    assert hc.post(CHAT_PATHS[0], headers=hc.alice, json={**payload, "case_id": str(case_b)}).status_code == 409
     doc = mongo["conversations"].find_one({"_id": ObjectId(cid)})
     assert (doc["case_id"], doc["document_id"], doc["message_count"]) == (str(case_a), str(document), 6)
     assert hc.delete(f"{BASE}/conversations/{cid}", headers=hc.alice).status_code == 200
@@ -184,11 +184,11 @@ def test_reclaimed_worker_cannot_overwrite_or_fail_the_current_reply(hc, mongo, 
         first = pool.submit(hc.post, CHAT_PATHS[0], headers=hc.alice, json=payload)
         try:
             assert entered.wait(5)
-            assert hc.post(CHAT_PATHS[1], headers=hc.alice, json=payload).status_code == 409
+            assert hc.post(CHAT_PATHS[0], headers=hc.alice, json=payload).status_code == 409
             mongo["messages"].update_one({"role": "assistant"}, {
                 "$set": {"updated_at": datetime.now(timezone.utc) - timedelta(hours=1)},
             })
-            winner = hc.post(CHAT_PATHS[1], headers=hc.alice, json=payload)
+            winner = hc.post(CHAT_PATHS[0], headers=hc.alice, json=payload)
             assert winner.status_code == 200
         finally:
             release.set()

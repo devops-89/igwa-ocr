@@ -73,7 +73,7 @@ def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, 
         )
     stored_ocr = mongo.ocr_documents.find_one({"document_id": doc_id})
 
-    response = hc.post("/python/api/v1/chat", json={
+    response = hc.post("/python/chat/", json={
         "conversation_id": output.conversation_id, "query": "Summarize this FIR.",
     }, headers=hc.alice)
     assert response.status_code == 200 and response.json()["conversation_id"] == output.conversation_id
@@ -97,7 +97,7 @@ def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, 
             ("assistant", result_type, f"{operation_id} completed", refs, {}),
         ])
 
-    timeline_path = f"/python/api/conversations/{output.conversation_id}/messages"
+    timeline_path = f"/python/chat/conversations/{output.conversation_id}/messages"
     timeline = hc.get(timeline_path, headers=hc.alice).json()["data"]["messages"]
     assert [row["type"] for row in timeline] == [
         "file_upload", "ocr_result", "text", "text", "text", "diary_generated", "progress_request",
@@ -114,7 +114,7 @@ def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, 
     diary_first = diary_history.DiaryHistory.resolve(owner, None, case=case)
     diary_record = mongo.conversations.find_one({"_id": diary_first.conversation_id})
     assert diary_record.get("conversation_id", str(diary_record["_id"])) == str(diary_record["_id"])
-    continued = hc.post("/python/api/chat", headers=hc.alice, json={
+    continued = hc.post("/python/chat/", headers=hc.alice, json={
         "conversation_id": str(diary_first.conversation_id), "query": "Which witnesses should police interview?",
     })
     assert continued.status_code == 200 and continued.json()["conversation_id"] == str(diary_first.conversation_id)

@@ -9,8 +9,8 @@ from backend.history_repo import HistoryRepo, utcnow
 from tests.conftest import FakeRag
 from tests.test_chat_history import hc, mongo, users  # noqa: F401 (fixtures)
 
-BASE = "/python/api"
-CHAT_PATHS = (f"{BASE}/v1/chat", f"{BASE}/chat")
+BASE = "/python/chat"
+CHAT_PATHS = (f"{BASE}/",)
 
 
 def conversation(db, owner, **fields):
@@ -64,7 +64,7 @@ def test_legacy_id_and_inconsistent_id_handling(hc, mongo):
     owner = str(hc.users["alice"])
     cid = conversation(mongo, owner)
     mongo.conversations.update_one({"_id": cid}, {"$unset": {"conversation_id": ""}})
-    response = hc.post(CHAT_PATHS[1], json={"conversation_id": str(cid), "query": "Explain the FIR"}, headers=hc.alice)
+    response = hc.post(CHAT_PATHS[0], json={"conversation_id": str(cid), "query": "Explain the FIR"}, headers=hc.alice)
     assert response.json()["conversation_id"] == str(cid)
     assert "conversation_id" not in mongo.conversations.find_one({"_id": cid})
     mongo.conversations.update_one({"_id": cid}, {"$set": {"conversation_id": str(ObjectId())}})
@@ -130,7 +130,7 @@ def test_document_selection_and_scope_ignore_cross_tenant_or_mismatched_records(
         ("Compare FIR alpha.pdf and bravo.pdf", {"alpha.pdf", "bravo.pdf"}),
         ("Compare all documents in this FIR", {"alpha.pdf", "bravo.pdf"}),
     ]:
-        response = hc.post(CHAT_PATHS[1], json={"conversation_id": str(cid), "query": question}, headers=hc.alice)
+        response = hc.post(CHAT_PATHS[0], json={"conversation_id": str(cid), "query": question}, headers=hc.alice)
         assert response.status_code == 200
         context = FakeRag.last["ocr_context"]
         rows = json.loads(context)

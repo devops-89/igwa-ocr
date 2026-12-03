@@ -1,4 +1,4 @@
-"""``/api/conversations`` routes. All require a verified bearer token; ownership is enforced in the service."""
+"""``/python/chat/conversations`` routes. All require a verified bearer token; ownership is enforced in the service."""
 
 from fastapi import APIRouter, Depends, Query
 
@@ -14,7 +14,7 @@ from backend.history_schema import (
 )
 
 router = APIRouter(
-    prefix="/api/conversations", tags=["conversations"],
+    prefix="/chat/conversations", tags=["conversations"],
     responses={**AUTH_RESPONSES, 409: {"description": "Stored conversation identifier is inconsistent"}}, route_class=AuthenticatedRoute,
 )
 

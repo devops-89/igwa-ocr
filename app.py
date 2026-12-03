@@ -340,26 +340,12 @@ def get_api_headers() -> dict[str, str]:
     return headers
 
 
-def fetch_saved_sessions(endpoint: str) -> list[dict]:
-    try:
-        res = requests.get(
-            f"{endpoint}/api/sessions",
-            headers=get_api_headers(),
-            timeout=2,
-        )
-        if res.status_code == 200:
-            return res.json().get("sessions", [])
-    except requests.RequestException:
-        pass
-    return []
-
-
 def fetch_conversation_messages(endpoint: str, conversation_id: str) -> list[dict]:
     pages = []
     cursor = None
     while True:
         response = requests.get(
-            f"{endpoint}/api/conversations/{conversation_id}/messages",
+            f"{endpoint}/chat/conversations/{conversation_id}/messages",
             params={"cursor": cursor} if cursor else {},
             headers=get_api_headers(),
             timeout=5,
@@ -522,7 +508,7 @@ with st.sidebar:
                 cursor_stack = st.session_state.get("conversation_pages", [None])
                 cursor = cursor_stack[-1]
                 response = requests.get(
-                    f"{api_url}/api/conversations", params={"cursor": cursor} if cursor else {},
+                    f"{api_url}/chat/conversations", params={"cursor": cursor} if cursor else {},
                     headers=get_api_headers(), timeout=5,
                 )
                 response.raise_for_status()
@@ -545,40 +531,6 @@ with st.sidebar:
                     st.rerun()
             except requests.RequestException:
                 st.caption("Saved conversations could not be loaded.")
-
-    # Saved Sessions Browser
-    saved_list = fetch_saved_sessions(api_url)
-    if saved_list:
-        with st.expander(f"📜 पूर्व सहेजे गए सत्र ({len(saved_list)})", expanded=False):
-            session_options = {
-                f"{s['session_id']} ({s.get('message_count', 0)} संदेश) - {s.get('title', '')[:20]}": s["session_id"]
-                for s in saved_list
-            }
-            selected_label = st.selectbox(
-                "सत्र चुनें",
-                options=list(session_options.keys()),
-                label_visibility="collapsed",
-            )
-            if st.button("📂 चयनित सत्र लोड करें (Load)", use_container_width=True):
-                target_id = session_options[selected_label]
-                try:
-                    load_res = requests.get(
-                        f"{api_url}/api/sessions/{target_id}",
-                        headers=get_api_headers(),
-                        timeout=3,
-                    )
-                    if load_res.status_code == 200:
-                        loaded_data = load_res.json()
-                        reset_authenticated_view()
-                        st.session_state.session_id = loaded_data.get("session_id", target_id)
-                        st.session_state.case_facts = loaded_data.get("case_facts")
-                        st.session_state.messages = loaded_data.get("messages", [])
-                        st.success(f"सत्र `{target_id}` लोड किया गया!")
-                        st.rerun()
-                    else:
-                        st.error("सत्र लोड करने में विफलता।")
-                except requests.RequestException:
-                    st.error("सर्वर से संपर्क नहीं हो सका।")
 
     st.divider()
 
@@ -840,7 +792,7 @@ if active_query:
                             payload["source"] = curr_source
 
                     response = requests.post(
-                        f"{api_url}/api/chat",
+                        f"{api_url}/chat/",
                         json=payload,
                         headers=get_api_headers(),
                         timeout=(15, 240),
