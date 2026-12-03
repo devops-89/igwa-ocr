@@ -21,11 +21,14 @@ from backend.schema import (
     ChatRequest,
     ChatResponse,
     HealthResponse,
+    SessionListResponse,
 )
 from backend.service import (
     APIError,
     chat,
+    get_session,
     is_rag_loaded,
+    list_sessions,
 )
 
 logger = logging.getLogger("chatbot.api")
@@ -43,6 +46,13 @@ chat_router = APIRouter(
     tags=["chat"], dependencies=[Depends(require_api_key)],
     responses={**AUTH_RESPONSES, 409: {"description": "Identifier, association or retry conflict"}},
     route_class=AuthenticatedRoute,
+)
+session_router = APIRouter(
+    prefix="/chat/sessions",
+    tags=["sessions"],
+    responses=AUTH_RESPONSES,
+    route_class=AuthenticatedRoute,
+    dependencies=[Depends(require_api_key)],
 )
 
 
@@ -64,7 +74,7 @@ def _dispatch_chat(payload: ChatRequest, request: Request, user: AuthenticatedUs
 
 
 @chat_router.post(
-    "/chat/",
+    "/chat",
     description=(
         "Create with a null or omitted conversation_id, or continue an owned chatbot, OCR or Case Diary "
         "conversation. MongoDB chat returns conversation_id and automatically loads authorized OCR context."
@@ -101,6 +111,34 @@ def chat_v1(
     ),
 ):
     return _dispatch_chat(payload, request, user)
+
+
+@chat_router.post(
+    "/chat",
+    description=(
+        "Create with a null or omitted conversation_id, or continue an owned chatbot, OCR or Case Diary "
+        "conversation. MongoDB chat returns conversation_id and automatically loads authorized OCR context."
+    ),
+    openapi_extra=csrf.WRITE_OPENAPI,
+    response_model=ChatResponse,
+    response_model_exclude_none=True,
+)
+def chat_legacy(
+    payload: ChatRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    return _dispatch_chat(payload, request, user)
+
+
+@session_router.get("", response_model=SessionListResponse)
+def get_sessions(user: AuthenticatedUser = Depends(require_user)):
+    return list_sessions(user.user_id)
+
+
+@session_router.get("/{session_id}")
+def get_saved_session(session_id: str, user: AuthenticatedUser = Depends(require_user)):
+    return get_session(user.user_id, session_id)
 
 
 @asynccontextmanager
@@ -225,7 +263,7 @@ def create_app() -> FastAPI:
     def root(request: Request):
         return RedirectResponse(url=request.url_for("swagger_ui_html"))
 
-    @router.get("/chat/csrf-token", tags=["auth"], include_in_schema=True,
+    @router.get("/api/csrf-token", tags=["auth"], include_in_schema=True,
                      dependencies=[Depends(require_api_key)], responses=AUTH_RESPONSES)
     def csrf_token(user: AuthenticatedUser = Depends(require_user)):
         """Issue a short-lived CSRF token (``CSRF_MODE=signed_token``) for cookie-authenticated writes.
@@ -244,6 +282,7 @@ def create_app() -> FastAPI:
         return {"status": "ok", "rag_loaded": is_rag_loaded()}
 
     router.include_router(chat_router)
+    router.include_router(session_router)
     router.include_router(conversation_router, dependencies=[Depends(require_api_key)])
     application.include_router(router)
     return application
