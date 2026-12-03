@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from bson import ObjectId
+from bson.errors import InvalidId
 from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
@@ -64,7 +65,13 @@ def _decode_cursor(cursor: str) -> dict[str, Any]:
 # Public (API-facing) projections
 # ---------------------------------------------------------------------
 
+def validate_conversation_identifier(doc: dict[str, Any]) -> None:
+    if "conversation_id" in doc and doc["conversation_id"] != str(doc["_id"]):
+        raise APIError(409, "conversation_id_conflict", "Conversation identifier is inconsistent.")
+
+
 def conversation_public(doc: dict[str, Any]) -> dict[str, Any]:
+    validate_conversation_identifier(doc)
     return {
         "conversation_id": str(doc["_id"]),
         "title": doc["title"],
@@ -99,6 +106,7 @@ def message_public(doc: dict[str, Any]) -> dict[str, Any]:
 
 class HistoryRepo:
     def __init__(self, db: Database):
+        self.database = db
         self.conversations = db[CONVERSATIONS]
         self.messages = db[MESSAGES]
 
@@ -115,7 +123,10 @@ class HistoryRepo:
         document_id: str | None = None,
     ) -> dict[str, Any]:
         now = utcnow()
+        oid = ObjectId()
         fields = {
+            "_id": oid,
+            "conversation_id": str(oid),
             "title": title,
             "title_source": title_source,  # default | auto | manual - auto titles never overwrite manual ones
             "summary": None,
@@ -127,12 +138,12 @@ class HistoryRepo:
             "next_sequence": 1,
             "created_at": now,
             "updated_at": now,
-            "last_message_at": now,
+            "last_message_at": None,
             "deleted_at": None,
         }
         if creation_request_id is None:
             doc = {"user_id": user_id, "is_deleted": False, **fields}
-            doc["_id"] = self.conversations.insert_one(doc).inserted_id
+            self.conversations.insert_one(doc)
             return doc
 
         # Atomic get-or-create so a retried "new conversation" request cannot create two.
@@ -164,11 +175,13 @@ class HistoryRepo:
         if cursor:
             payload = _decode_cursor(cursor)
             try:
-                at = datetime.fromtimestamp(int(payload["t"]) / 1000, tz=timezone.utc)
+                at = datetime.fromtimestamp(int(payload["t"]) / 1000, tz=timezone.utc) if payload["t"] is not None else None
                 oid = ObjectId(str(payload["i"]))
-            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            except (KeyError, TypeError, ValueError, OverflowError, InvalidId) as exc:
                 raise APIError(400, "invalid_cursor", "The pagination cursor is invalid.") from exc
-            filt["$or"] = [{"last_message_at": {"$lt": at}}, {"last_message_at": at, "_id": {"$lt": oid}}]
+            filt["$or"] = [{"last_message_at": at, "_id": {"$lt": oid}}]
+            if at is not None:
+                filt["$or"].extend([{"last_message_at": {"$lt": at}}, {"last_message_at": None}])
 
         with self.conversations.find(filt, {"case_context": 0}).sort([("last_message_at", -1), ("_id", -1)]) as cursor:
             docs = list(islice(filter(visible, cursor), limit + 1))
@@ -177,7 +190,8 @@ class HistoryRepo:
         next_cursor = None
         if has_more and docs:
             last = docs[-1]
-            stamp = int(_aware(last["last_message_at"]).timestamp() * 1000)
+            at = _aware(last["last_message_at"])
+            stamp = int(at.timestamp() * 1000) if at is not None else None
             next_cursor = _encode_cursor({"t": stamp, "i": str(last["_id"])})
         return docs, next_cursor, has_more
 
@@ -259,10 +273,14 @@ class HistoryRepo:
     def touch(self, user_id: str, conversation_id: ObjectId, *, at: datetime) -> None:
         # Completed messages are append-only. A slower reconciliation must not lower the count.
         count = self.message_count(user_id, conversation_id)
-        self.conversations.update_one(
-            {"_id": conversation_id, "user_id": user_id, "is_deleted": False},
-            {"$max": {"message_count": count, "updated_at": at, "last_message_at": at}},
+        scope = {"_id": conversation_id, "user_id": user_id, "is_deleted": False}
+        activity = {"message_count": count, "updated_at": at}
+        initialized = self.conversations.update_one(
+            {**scope, "last_message_at": None},
+            {"$set": {"last_message_at": at}, "$max": activity},
         )
+        if not initialized.matched_count:
+            self.conversations.update_one(scope, {"$max": {**activity, "last_message_at": at}})
 
     # -------------------------------- messages --------------------------------
 

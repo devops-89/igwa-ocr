@@ -460,6 +460,7 @@ with st.sidebar:
     st.divider()
 
     configured_url = os.getenv("CHAT_API_URL", "http://127.0.0.1:8000").rstrip("/")
+    configured_url = configured_url.removesuffix("/python/chat")
     if not configured_url.endswith(API_PREFIX):
         configured_url += API_PREFIX
     api_url = st.text_input(

@@ -14,7 +14,7 @@ from backend.service import APIError
 from tests.conftest import FakeRag
 from tests.test_chat_history import LEGAL_Q, hc, mongo, users  # noqa: F401 (fixtures)
 
-BASE = "/python/chat/api"
+BASE = "/python/api"
 CHAT_PATHS = [f"{BASE}/v1/chat", f"{BASE}/chat"]
 
 
@@ -54,7 +54,7 @@ def test_create_route_removed_and_auth_still_precedes_writes(hc, mongo):
     path = f"{BASE}/conversations"
     assert hc.post(path, headers=hc.alice, json={}).status_code == 405
     assert hc.get(path, headers=hc.alice).json()["data"]["conversations"] == []
-    paths = hc.get("/python/chat/openapi.json").json()["paths"]
+    paths = hc.get("/openapi.json").json()["paths"]
     assert set(paths[path]) == {"get"}
     for chat_path in CHAT_PATHS:
         assert "post" in paths[chat_path]
@@ -116,8 +116,8 @@ def test_authorized_late_association_preserves_existing_links(hc, mongo):
     assert hc.post(CHAT_PATHS[1], headers=hc.alice, json={**payload, "case_id": str(private_case)}).status_code == 404
     assert hc.post(CHAT_PATHS[1], headers=hc.alice, json={**payload, "case_id": str(case_a)}).status_code == 200
     assert hc.post(CHAT_PATHS[0], headers=hc.alice, json={**payload, "document_id": str(document)}).status_code == 200
-    assert hc.post(CHAT_PATHS[0], headers=hc.alice, json={**payload, "document_id": str(second_document)}).status_code == 404
-    assert hc.post(CHAT_PATHS[1], headers=hc.alice, json={**payload, "case_id": str(case_b)}).status_code == 404
+    assert hc.post(CHAT_PATHS[0], headers=hc.alice, json={**payload, "document_id": str(second_document)}).status_code == 409
+    assert hc.post(CHAT_PATHS[1], headers=hc.alice, json={**payload, "case_id": str(case_b)}).status_code == 409
     doc = mongo["conversations"].find_one({"_id": ObjectId(cid)})
     assert (doc["case_id"], doc["document_id"], doc["message_count"]) == (str(case_a), str(document), 6)
     assert hc.delete(f"{BASE}/conversations/{cid}", headers=hc.alice).status_code == 200

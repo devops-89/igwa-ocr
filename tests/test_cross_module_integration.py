@@ -1,0 +1,121 @@
+"""Exercise the local OCR and Diary persistence adapters against the chatbot test API."""
+
+import json
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from backend.history_repo import utcnow
+from backend.resource_access import _case_filter
+from tests.conftest import FakeRag
+from tests.test_chat_history import hc, mongo, users  # noqa: F401 (fixtures)
+
+WORKSPACE = Path(__file__).resolve().parents[2]
+
+
+def _module(monkeypatch, name, **attrs):
+    module = ModuleType(name)
+    module.__dict__.update(attrs)
+    monkeypatch.setitem(sys.modules, name, module)
+    return module
+
+
+def _load(monkeypatch, name, path):
+    module = _module(monkeypatch, name, __file__=str(path), __package__=name.rpartition(".")[0])
+    exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
+    return module
+
+
+def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, mongo, monkeypatch):
+    ocr_dir = WORKSPACE / "Igwa_ocr" / "services" / "ocr"
+    diary_dir = WORKSPACE / "igwa_diary" / "igwa_diary"
+    if not (ocr_dir / "history.py").is_file() or not (diary_dir / "history.py").is_file():
+        pytest.skip("Local OCR and Case Diary source checkouts are required for the adapter integration test")
+
+    _module(monkeypatch, "services", __path__=[])
+    ocr_package = _module(monkeypatch, "services.ocr", __path__=[])
+    _module(monkeypatch, "config.database", get_mongo_client=lambda: mongo.client)
+    _module(monkeypatch, "config.settings", get_settings=lambda: SimpleNamespace(
+        chat_history_enabled=True, mongodb_db_name="Igwa",
+    ))
+    schemas = _load(monkeypatch, "services.ocr.schemas", ocr_dir / "schemas.py")
+    storage = _load(monkeypatch, "services.ocr.storage", ocr_dir / "storage.py")
+    ocr_package.storage = storage
+    ocr_history = _load(monkeypatch, "services.ocr.history", ocr_dir / "history.py")
+    monkeypatch.setattr(storage, "_collection", lambda: mongo.ocr_documents)
+    monkeypatch.setattr(ocr_history, "_db", lambda: mongo)
+    # Mongomock has no sessions. Run the production persistence callback against the isolated database.
+    monkeypatch.setattr(ocr_history, "_transaction", lambda callback: callback(None))
+
+    _module(monkeypatch, "igwa_diary", __path__=[])
+    _module(monkeypatch, "igwa_diary.database", get_db=lambda: mongo, case_access_filter=_case_filter)
+    diary_history = _load(monkeypatch, "igwa_diary.history", diary_dir / "history.py")
+    monkeypatch.setattr(diary_history.DiaryHistory, "transaction", staticmethod(lambda callback: callback(None)))
+
+    owner = str(hc.users["alice"])
+    upload = ocr_history.resolve(owner, None)
+    doc_id = str(uuid4())
+    output = schemas.OCRUploadResponse(
+        conversation_id=upload.id, document_id=doc_id, job_id=doc_id, filename="fir.pdf",
+        status="completed", ocr_model="stub-provider", ocr_data={"full_text": "FIR records a stolen motorcycle."},
+        metadata_status="pending",
+    )
+    ocr_history.persist_upload(upload, output, utcnow(), utcnow())
+    for status in ("processing", "completed"):
+        ocr_history.finish_metadata(
+            doc_id, user_id=owner, conversation_id=output.conversation_id,
+            metadata_status=schemas.MetadataStatus(status),
+            metadata={"fir_number": "12/2026"} if status == "completed" else None,
+            isFir=status == "completed",
+        )
+    stored_ocr = mongo.ocr_documents.find_one({"document_id": doc_id})
+
+    response = hc.post("/python/api/v1/chat", json={
+        "conversation_id": output.conversation_id, "query": "Summarize this FIR.",
+    }, headers=hc.alice)
+    assert response.status_code == 200 and response.json()["conversation_id"] == output.conversation_id
+    context = json.loads(FakeRag.last["ocr_context"])[0]
+    assert "stolen motorcycle" in context["text_excerpt"] and context["metadata"]["fir_number"] == "12/2026"
+
+    case = {"_id": hc.users["alice"], "createdById": owner, "firNumber": "12/2026"}
+    mongo.cases.insert_one(case)
+    case_id = str(case["_id"])
+    diary = diary_history.DiaryHistory.resolve(owner, output.conversation_id, case=case)
+    evidence = mongo.evidences.insert_one({"caseId": case_id}).inserted_id
+    operations = [
+        ("generation", ("text", "diary_generated"), {"case_id": case_id}),
+        ("progress", ("progress_request", "progress_added"), {"case_id": case_id}),
+        ("evidence", ("evidence_upload", "evidence_added"), {"case_id": case_id, "evidence_id": str(evidence)}),
+        ("lock", ("text", "diary_locked"), {"case_id": case_id}),
+    ]
+    for operation_id, (request_type, result_type), refs in operations:
+        assert diary.record(operation_id, case_id, [
+            ("user", request_type, operation_id, refs, {}),
+            ("assistant", result_type, f"{operation_id} completed", refs, {}),
+        ])
+
+    timeline_path = f"/python/api/conversations/{output.conversation_id}/messages"
+    timeline = hc.get(timeline_path, headers=hc.alice).json()["data"]["messages"]
+    assert [row["type"] for row in timeline] == [
+        "file_upload", "ocr_result", "text", "text", "text", "diary_generated", "progress_request",
+        "progress_added", "evidence_upload", "evidence_added", "text", "diary_locked",
+    ]
+    assert [row["sequence_number"] for row in timeline] == list(range(1, 13))
+    assert timeline[1]["data"]["metadata_status"] == "completed"
+    assert hc.get(timeline_path, headers=hc.bob).status_code == 404
+    assert mongo.conversations.count_documents({}) == 1
+    doc = mongo.conversations.find_one()
+    assert doc["case_id"] == case_id and doc["document_id"] is None and doc["message_count"] == 12
+    assert mongo.ocr_documents.find_one({"document_id": doc_id}) == stored_ocr
+
+    diary_first = diary_history.DiaryHistory.resolve(owner, None, case=case)
+    diary_record = mongo.conversations.find_one({"_id": diary_first.conversation_id})
+    assert diary_record.get("conversation_id", str(diary_record["_id"])) == str(diary_record["_id"])
+    continued = hc.post("/python/api/chat", headers=hc.alice, json={
+        "conversation_id": str(diary_first.conversation_id), "query": "Which witnesses should police interview?",
+    })
+    assert continued.status_code == 200 and continued.json()["conversation_id"] == str(diary_first.conversation_id)
+    assert mongo.conversations.count_documents({}) == 2

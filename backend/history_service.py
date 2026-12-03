@@ -24,6 +24,7 @@ from backend.auth import AuthenticatedUser
 from backend.guardrails import GUARDRAIL_REFUSAL_MESSAGE, is_degenerate_output, is_police_investigation_query
 from backend.history_context import (
     DEFAULT_TITLE,
+    estimate_tokens,
     conversation_scenario,
     generate_title,
     select_context,
@@ -36,7 +37,9 @@ from backend.history_repo import (
     conversation_public,
     message_public,
     parse_object_id,
+    validate_conversation_identifier,
 )
+from backend.ocr_context import is_document_question, load_ocr_context
 from backend.resource_access import allowed_case_ids, authorize_references, authorize_saved
 from backend.schema import ChatRequest
 from backend.service import APIError
@@ -80,6 +83,7 @@ def create_conversation(
     if doc["is_deleted"]:
         raise _not_found()
     authorize_saved(user.user_id, doc)
+    validate_conversation_identifier(doc)
     return doc
 
 
@@ -125,6 +129,7 @@ def _owned_conversation(repo: HistoryRepo, user: AuthenticatedUser, conversation
     if doc is None:  # missing, deleted and someone else's are indistinguishable by design
         raise _not_found()
     authorize_saved(user.user_id, doc)
+    validate_conversation_identifier(doc)
     return doc
 
 
@@ -165,7 +170,7 @@ def delete_conversation(user: AuthenticatedUser, conversation_id: str) -> dict[s
         deleted = repo.soft_delete(user.user_id, owned["_id"])
     if not deleted:
         raise _not_found()
-    return {"conversation_id": conversation_id, "deleted": True}
+    return {"conversation_id": str(owned["_id"]), "deleted": True}
 
 
 # ---------------------------------------------------------------------
@@ -191,12 +196,14 @@ def associate_references(
         return conversation
     for _ in range(3):
         old_case, old_document = conversation.get("case_id"), conversation.get("document_id")
-        if old_document is not None and document_id is not None and old_document != document_id:
-            raise _not_found()
-        document_id = document_id if document_id is not None else old_document
-        canonical_case = authorize_references(user.user_id, case_id if case_id is not None else old_case, document_id)
+        canonical_case = authorize_references(
+            user.user_id, case_id if case_id is not None else old_case, document_id,
+        )
         if old_case is not None and canonical_case != old_case:
-            raise _not_found()
+            raise APIError(409, "case_association_conflict", "Conversation is linked to a different case.")
+        if old_document is not None and document_id is not None and old_document != document_id:
+            raise APIError(409, "document_association_conflict", "Conversation is linked to different evidence.")
+        document_id = document_id if document_id is not None else old_document
         if (canonical_case, document_id) == (old_case, old_document):
             return conversation
         updated = repo.associate(user.user_id, conversation, canonical_case, document_id)
@@ -287,7 +294,7 @@ def _begin_turn(
 
 
 def _build_context(
-    repo: HistoryRepo, user_id: str, conversation: dict[str, Any], user_sequence: int
+    repo: HistoryRepo, user_id: str, conversation: dict[str, Any], user_sequence: int, ocr_tokens: int = 0
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Bounded history of this conversation (only answered, completed turns) and its rolling summary."""
     settings = get_settings()
@@ -295,7 +302,7 @@ def _build_context(
     history = select_context(
         docs,
         max_messages=settings.chat_context_max_messages,
-        max_tokens=settings.chat_context_max_tokens,
+        max_tokens=settings.chat_context_max_tokens - ocr_tokens,
     )
     summary = conversation.get("summary")
 
@@ -334,7 +341,7 @@ def _response_from_assistant(
 
 def _generate(
     payload: ChatRequest, conversation: dict[str, Any], history: list[dict[str, Any]],
-    summary: str | None,
+    summary: str | None, ocr_context: str | None = None,
 ) -> dict[str, Any]:
     """Guardrails + RAG. Pure compute: no database access, so no connection/transaction is held."""
     context = base_service.build_case_context(payload) or conversation.get("case_context")
@@ -348,7 +355,9 @@ def _generate(
         scenario = prior or payload.query
         follow_up = payload.query if prior else None
 
-    guardrail_text = " ".join([payload.query, context or "", *(m["content"] for m in chat_history)])
+    ocr_guardrail_context = ocr_context if is_document_question(payload.query) else None
+    guardrail_text = " ".join([payload.query, context or "", ocr_guardrail_context or "",
+                               *(m["content"] for m in chat_history)])
     if not is_police_investigation_query(guardrail_text):
         return {"answer": GUARDRAIL_REFUSAL_MESSAGE, "sources": [], "warn": False, "guardrail": True,
                 "model": None, "context": context}
@@ -358,7 +367,8 @@ def _generate(
         follow_up=follow_up,
         allow_groq_fallback=True,
         chat_history=chat_history,
-        max_output_tokens=base_service.get_output_token_limit(payload.query, has_case_context=bool(context)),
+        max_output_tokens=base_service.get_output_token_limit(payload.query, has_case_context=bool(context or ocr_context)),
+        **({"ocr_context": ocr_context} if ocr_context else {}),
     )
     return {
         "answer": answer,
@@ -426,14 +436,21 @@ def _run_turn(
                 return _response_from_assistant(
                     _owned_conversation(repo, user, str(cid)), user_msg, assistant, replayed=True,
                 )
-            history, summary = _build_context(repo, owner, conversation, user_msg["sequence_number"])
+            conversation = _owned_conversation(repo, user, str(cid))
+            ocr_context = load_ocr_context(
+                repo, owner, cid, payload.query, user_msg["sequence_number"],
+                max_tokens=get_settings().chat_context_max_tokens // 2,
+            )
+            history, summary = _build_context(
+                repo, owner, conversation, user_msg["sequence_number"], estimate_tokens(ocr_context or ""),
+            )
     except APIError:
         if assistant is not None and assistant["status"] == "processing":
             _safe_end(repo, owner, assistant, "failed", "HistoryWriteFailed")
         raise
 
     try:
-        result = _generate(payload, conversation, history, summary)
+        result = _generate(payload, conversation, history, summary, ocr_context)
     except BaseException as exc:  # record cancellation and preserve the original exception
         is_error = isinstance(exc, Exception)
         _safe_end(repo, owner, assistant, "failed" if is_error else "cancelled", type(exc).__name__)

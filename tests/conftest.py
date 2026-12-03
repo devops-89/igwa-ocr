@@ -10,9 +10,9 @@ class FakeRag:
         pass
 
     def analyze_gemini(self, scenario, follow_up=None, allow_groq_fallback=True, image_attachments=None,
-                       chat_history=None, max_output_tokens=1200):
+                       chat_history=None, max_output_tokens=1200, ocr_context=None):
         FakeRag.last = dict(scenario=scenario, follow_up=follow_up, history=chat_history,
-                            images=image_attachments, max_output_tokens=max_output_tokens)
+                            images=image_attachments, max_output_tokens=max_output_tokens, ocr_context=ocr_context)
         return "उत्तर: BNS धारा 103 लागू।", [{"source": "bns.pdf", "text": "line one\nline two"}], None
 
 @pytest.fixture(autouse=True)

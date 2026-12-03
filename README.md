@@ -57,8 +57,8 @@ Add your API keys in `.env`:
 GEMINI_API_KEY="key1,key2,key3"
 GEMINI_API_KEYS="key4,key5"             # Optional additional keys
 GROQ_API_KEY="your_groq_api_key"        # Optional fallback
-CHAT_API_URL="http://127.0.0.1:8000/python/chat"    # Optional
-CHATBOT_API_KEY="your_api_key"           # Optional; protects all API routes except /python/chat/health
+CHAT_API_URL="http://127.0.0.1:8000/python"    # Optional
+CHATBOT_API_KEY="your_api_key"           # Optional; protects all API routes except /python/health
 ```
 
 ### 3. Run the Application
@@ -76,8 +76,8 @@ streamlit run app.py
 ```
 
 - **Web UI:** `http://localhost:8501`
-- **Swagger Docs:** `http://127.0.0.1:8000/python/chat/docs`
-- **ngrok URL:** 'https://rebirth-equator-esophagus.ngrok-free.dev/python/chat/docs'
+- **Swagger Docs:** `http://127.0.0.1:8000/docs`
+- **ngrok URL:** 'https://rebirth-equator-esophagus.ngrok-free.dev/docs'
 
 ---
 
@@ -85,12 +85,12 @@ streamlit run app.py
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/python/chat/health` | Service health & index status |
-| `POST` | `/python/chat/api/v1/chat` | Send a message with MongoDB conversation history |
-| `POST` | `/python/chat/api/chat` | Same chat and history behavior as `/python/chat/api/v1/chat` |
-| `GET` | `/python/chat/api/sessions` | List the authenticated user's saved file sessions |
-| `GET` | `/python/chat/api/sessions/{id}` | Retrieve history for a specific session |
-| `GET` | `/python/chat/docs` | Interactive Swagger API documentation |
+| `GET` | `/python/health` | Service health & index status |
+| `POST` | `/python/api/v1/chat` | Send a message with MongoDB conversation history |
+| `POST` | `/python/api/chat` | Same chat and history behavior as `/python/api/v1/chat` |
+| `GET` | `/python/api/sessions` | List the authenticated user's saved file sessions |
+| `GET` | `/python/api/sessions/{id}` | Retrieve history for a specific session |
+| `GET` | `/docs` | Interactive Swagger API documentation |
 
 Chat and session endpoints require an account access token. Both chat routes use MongoDB history by default and accept an existing `session_id` for legacy file sessions. OCR data remains request-supplied chat context. If `CHATBOT_API_KEY` is configured, include `X-API-Key` on protected endpoints. API responses include an `X-Request-ID` and structured errors carry the same ID.
 
@@ -110,7 +110,7 @@ For a normal legal question, send only `query`. To ask about a typed case, put t
 
 ### Continuing a Persistent Chat
 
-First request (`POST /python/chat/api/chat`):
+First request (`POST /python/api/chat`):
 
 ```json
 {
@@ -140,8 +140,8 @@ All chatbot data routes require an IGWA access token. File sessions are stored u
 ```
 Client ──Bearer JWT──▶ FastAPI ──▶ auth.py (verify JWT, check users._id exists/ACTIVE/tokenVersion; read-only)
                           │
-                          ├─▶ history_routes.py  /python/chat/api/conversations…  (CRUD, pagination)
-                          └─▶ routes.py /python/chat/api/v1/chat ─▶ history_service.chat_turn ─▶ guardrails + existing RAG
+                          ├─▶ history_routes.py  /python/api/conversations…  (CRUD, pagination)
+                          └─▶ routes.py /python/api/v1/chat ─▶ history_service.chat_turn ─▶ guardrails + existing RAG
                                                          │ history_context.py (token-bounded memory, titles, summary)
                                                          └─ history_repo.py ─▶ db.py (one pooled MongoClient)
 ```
@@ -153,7 +153,7 @@ Client ──Bearer JWT──▶ FastAPI ──▶ auth.py (verify JWT, check us
 | `backend/history_repo.py` | All MongoDB queries (every one scoped by `user_id`) |
 | `backend/history_service.py` | Conversation CRUD + the chat-turn lifecycle |
 | `backend/history_context.py` | Pure helpers: context window/token budget, titles, rolling summary |
-| `backend/history_routes.py`, `history_schema.py` | `/python/chat/api/conversations` routes and Pydantic models |
+| `backend/history_routes.py`, `history_schema.py` | `/python/api/conversations` routes and Pydantic models |
 
 The API is synchronous (like the existing endpoints), so it uses the thread-safe, pooled synchronous PyMongo client; endpoints run in FastAPI's threadpool and never block the event loop.
 
@@ -166,11 +166,12 @@ The account backend issues the access token. The chatbot accepts a Bearer header
 `conversations` (ids are `ObjectId`; `user_id` is `str(users._id)`, the same convention as `user_profiles.userId`):
 
 ```json
-{ "_id": "ObjectId", "user_id": "str", "title": "str", "title_source": "default|auto|manual",
+{ "_id": "ObjectId", "conversation_id": "string form of _id",
+  "user_id": "str", "title": "str", "title_source": "default|auto|manual",
   "summary": "str|null", "summary_upto_sequence": 0, "case_context": "str|null",
   "case_context_sequence": "int (optional)", "case_id": "str|null", "document_id": "str|null",
   "message_count": 0, "next_sequence": 1, "creation_request_id": "str (optional)",
-  "created_at": "UTC datetime", "updated_at": "UTC datetime", "last_message_at": "UTC datetime",
+  "created_at": "UTC datetime", "updated_at": "UTC datetime", "last_message_at": "UTC datetime|null",
   "is_deleted": false, "deleted_at": null }
 ```
 
@@ -209,19 +210,19 @@ See `.env.example`: `MONGODB_URI`, `MONGODB_DB_NAME`, `JWT_SECRET` (+ optional `
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/python/chat/api/conversations?limit=&cursor=&q=` | newest first, cursor pagination, title search, deleted hidden |
-| `GET` | `/python/chat/api/conversations/{id}` | owner only |
-| `GET` | `/python/chat/api/conversations/{id}/messages?limit=&cursor=` | newest page, returned oldest→newest; pass `next_cursor` for older |
-| `PATCH` | `/python/chat/api/conversations/{id}` | `{"title": "..."}` (1-120 chars) |
-| `DELETE` | `/python/chat/api/conversations/{id}` | soft delete |
-| `POST` | `/python/chat/api/v1/chat` (also `/python/chat/api/chat`) | existing endpoint + optional `conversation_id`, `request_id` |
+| `GET` | `/python/api/conversations?limit=&cursor=&q=` | newest first, cursor pagination, title search, deleted hidden |
+| `GET` | `/python/api/conversations/{id}` | owner only |
+| `GET` | `/python/api/conversations/{id}/messages?limit=&cursor=` | newest page, returned oldest→newest; pass `next_cursor` for older |
+| `PATCH` | `/python/api/conversations/{id}` | `{"title": "..."}` (1-120 chars) |
+| `DELETE` | `/python/api/conversations/{id}` | soft delete |
+| `POST` | `/python/api/v1/chat` (also `/python/api/chat`) | existing endpoint + optional `conversation_id`, `request_id` |
 
 Errors keep the existing shape `{"code", "message", "request_id"}`: `401` (`authentication_required`, `invalid_token`, `token_expired`, `token_revoked`), `404 conversation_not_found` (missing, deleted, malformed id **and** other users' conversations - indistinguishable), `409` (`request_in_progress`, `request_id_reused`), `422`/`400` validation, `502 upstream_failure`, `503` (`history_unavailable`, `history_write_failed`, `auth_not_configured`).
 
 ### Chat with history
 
 ```http
-POST /python/chat/api/v1/chat
+POST /python/api/v1/chat
 Authorization: Bearer <jwt>
 { "query": "Explain Section 302 of the IPC.", "conversation_id": null, "request_id": "client-uuid-1" }
 ```
@@ -231,7 +232,7 @@ Authorization: Bearer <jwt>
   "answer": "...", "sources": [{"idx": 1, "file": "BNS2023.pdf", "snippet": "..."}],
   "warn": false, "guardrail": false, "model": "gemini" }
 ```
-Both chat routes return the same response structure. A null or omitted `conversation_id` starts a new conversation under the authenticated user. A supplied ID must be a valid, owned, non-deleted MongoDB ObjectId, or the API returns `404`. Follow-ups return the same ID. The public `POST /python/chat/api/conversations` route has been removed. Use `PATCH` to set a manual title after the first turn.
+Both chat routes return the same response structure. A null or omitted `conversation_id` starts a new conversation under the authenticated user. A supplied ID must be a valid, owned, non-deleted MongoDB ObjectId, or the API returns `404`. Follow-ups return the same canonical ID. An inconsistent explicit stored ID or conflicting authorized case or evidence links return `409`. Older records with only `_id` remain readable and need no backfill. The public `POST /python/api/conversations` route has been removed. Use `PATCH` to set a manual title after the first turn.
 
 For existing file sessions, omit `conversation_id` and send the legacy `session_id`. Supplying both fields with a nonempty session ID returns `400`. File and MongoDB history remain separate. Deployments with `CHAT_HISTORY_ENABLED=false` retain file-backed chat when `conversation_id` is omitted. An explicit null or valid conversation ID requires enabled MongoDB history and returns `503` while disabled.
 
@@ -252,19 +253,27 @@ Titles: `New Chat` → generated deterministically from the first message (quest
 ### Frontend integration
 
 1. Sign in with the account backend, keep its access token and send `Authorization: Bearer ...` on every call (refresh it on `401 token_expired`).
-2. Sidebar: `GET /python/chat/api/conversations` (append `?cursor=<next_cursor>` while `has_more`; `?q=` to search).
+2. Sidebar: `GET /python/api/conversations` (append `?cursor=<next_cursor>` while `has_more`; `?q=` to search).
 3. New Chat clears the active ID locally. Send `conversation_id: null` with the first question. **Store the returned `conversation_id`** and send it with every following message.
-4. Open a chat: `GET /python/chat/api/conversations/{id}/messages`; scrolling up → `?cursor=<next_cursor>`.
+4. Open a chat: `GET /python/api/conversations/{id}/messages`; scrolling up → `?cursor=<next_cursor>`.
 5. Send: generate `request_id = crypto.randomUUID()` per message; reuse it only when retrying after a network/5xx error. Render `answer`/`sources`; show `status: failed` messages with a Retry button.
 6. Rename: `PATCH`; delete: `DELETE` (then remove it from the list). Treat `404` as "gone".
 7. Streaming: the API is not streamed today, so there are no stream events. If streaming is added later, create the assistant message as `processing` before streaming and finalise it once.
 
 ### Postman
 
-1. Set `chatBase` to `http://127.0.0.1:8000/python/chat`. Choose **Authorization ? Bearer Token** and use a Node.js access token.
+1. Set `chatBase` to `http://127.0.0.1:8000/python`. Choose **Authorization ? Bearer Token** and use a Node.js access token.
 2. POST to `{{chatBase}}/api/v1/chat` with JSON `{"query":"What steps should police take after registering an FIR?","conversation_id":null,"request_id":"first-message"}`. Copy the response's `conversation_id`.
 3. POST to the same URL with `{"query":"What evidence should be collected next?","conversation_id":"<copied ID>","request_id":"second-message"}`. The response keeps that ID. Use `GET {{chatBase}}/api/conversations/<copied ID>/messages` to see both turns.
 4. Reuse the same request ID only for retrying the same operation. Use **New Chat** and a fresh key to intentionally start another conversation. For cookie auth, set the API host's cookies and use the matching CSRF header on writes.
+
+### Continue from OCR or Case Diary
+
+Upload the PDF through OCR or start an operation through Case Diary. Save its returned `conversation_id` and send it with `query` to either Chat URL. In Postman, replace the first request body with `{"conversation_id":"<OCR or Diary response ID>","query":"Summarize this FIR."}` and use the same user's access token.
+
+The chatbot resolves completed OCR timeline entries using the current conversation and authenticated user. It then reads the corresponding `ocr_documents` record by both UUID references, owner and conversation. No PDF, OCR text or extracted metadata needs to be resent. The conversation-level `document_id` still refers to Case Diary evidence.
+
+OCR text is available while metadata is pending, processing, failed, or skipped. When extraction completes, subsequent questions read the latest metadata. For document-specific questions, mention the filename or OCR UUID. Each selected file is labelled separately, and comparison questions can use up to three recent documents. Older or longer documents may be omitted or truncated to fit the context budget. OCR text goes to the selected model provider as untrusted reference data. It stays out of the shared legal index and persisted conversation case context.
 
 ### Internal timeline integration
 
@@ -272,7 +281,7 @@ Trusted backend code can resolve an authenticated user's conversation with `reso
 
 Messages support `text`, `file_upload`, `ocr_result`, `case_created`, `diary_request`, `diary_generated`, `progress_request`, `progress_added`, `evidence_upload`, `evidence_added`, `diary_locked`, and `error`. Sources are `chatbot`, `ocr`, `case_diary`, and `system`. Events support `pending`, `completed`, and `failed`; chatbot turns retain `processing` and `cancelled`. Existing messages default to `text` and `chatbot` with empty `data` and `references` when read.
 
-The modules will authorize their own resources before recording references and keep business records and files in their existing stores. The public messages API reads the timeline. Module wiring remains future work.
+OCR and Case Diary record their events directly in the shared database and retain ownership of their business records. The public messages API reads the combined timeline. Future integrations can reuse the same internal contract.
 
 ### Testing
 
@@ -281,7 +290,9 @@ python -m pytest tests -q          # in-memory MongoDB mock (default; never touc
 IGWA_TEST_MONGODB_URI="<uri>" python -m pytest tests/test_chat_history.py   # optional: real server, throwaway igwa_test_<random> database, dropped afterwards
 ```
 
-Manual check: start the API, open `/python/chat/docs`, and use **Authorize** with an access token from the account backend.
+The cross-module integration test uses the local OCR and Case Diary persistence adapters with mocked transactions and a shared isolated database. It exercises the Chatbot HTTP routes. Run it with `python -m pytest tests/test_cross_module_integration.py -q` from this checkout.
+
+Manual check: start the API, open `/docs`, and use **Authorize** with an access token from the account backend.
 
 ### Data retention and migration
 
@@ -292,14 +303,14 @@ Manual check: start the API, open `/python/chat/docs`, and use **Authorize** wit
 
 ## Client configuration
 
-Use the same HS256 access-signing secret and claims configuration as Case Diary. Set `DIARY_JWT_ACCESS_SECRET` (or `JWT_SECRET`), `MONGODB_URI`, and the shared `MONGODB_DB_NAME` (default `Igwa`). The API requires a valid ObjectId in `sub` and an integer `exp`. Configure `DIARY_JWT_TYPE_CLAIM` and `DIARY_JWT_ACCESS_TYPE`, or set `DIARY_JWT_ACCESS_KEY_ONLY=true` when the key is dedicated to access tokens. Copy `DIARY_JWT_ISSUER`, `DIARY_JWT_AUDIENCE`, and `DIARY_JWT_REQUIRED_CLAIMS` if used. MongoDB access needs reads on `users`, `cases`, and `evidences`, and reads/writes plus index creation on `conversations` and `messages`.
+Use the same HS256 access-signing secret and claims configuration as Case Diary. Set `DIARY_JWT_ACCESS_SECRET` (or `JWT_SECRET`), `MONGODB_URI`, and the shared `MONGODB_DB_NAME` (default `Igwa`). The API requires a valid ObjectId in `sub` and an integer `exp`. Configure `DIARY_JWT_TYPE_CLAIM` and `DIARY_JWT_ACCESS_TYPE`, or set `DIARY_JWT_ACCESS_KEY_ONLY=true` when the key is dedicated to access tokens. Copy `DIARY_JWT_ISSUER`, `DIARY_JWT_AUDIENCE`, and `DIARY_JWT_REQUIRED_CLAIMS` if used. MongoDB access needs reads on `users`, `cases`, `evidences`, and `ocr_documents`, and reads/writes plus index creation on `conversations` and `messages`.
 
 Set `DIARY_ALLOWED_ORIGINS` to the exact browser frontend origins. If `CHATBOT_API_KEY` is configured, send `X-API-Key` on business requests in addition to the account credential. Serve the deployed API over HTTPS.
 
 - **Flutter and Bearer clients.** Send `Authorization: Bearer <access token>`. A supplied Authorization header is authoritative. Missing, malformed, invalid, or expired credentials and duplicate authentication credentials return `401`.
 - **Browser cookie clients.** Send credentials using the existing `accessToken` cookie. For writes, send the `csrf-token` cookie and copy its decoded value into `X-CSRF-TOKEN`. Cookie-authenticated writes with an `Origin` header require an exact trusted match. The CSRF pair is also required for a Bearer write carrying the CSRF cookie. CSRF failures return `403`.
 - **Resource access.** Missing and inaccessible resources return `404`. The verified user ID scopes sessions and history. Case access follows Case Diary's rule for owners and explicitly assigned legacy cases.
-- **Token issuance.** The account backend manages the access and CSRF cookies, including their scope and flags. The optional legacy `GET /python/chat/api/csrf-token` issuer requires `CSRF_MODE=signed_token` and `CSRF_SECRET`. Its issued tokens still require the cookie/header pair.
+- **Token issuance.** The account backend manages the access and CSRF cookies, including their scope and flags. The optional legacy `GET /python/api/csrf-token` issuer requires `CSRF_MODE=signed_token` and `CSRF_SECRET`. Its issued tokens still require the cookie/header pair.
 
 ### Local restart and smoke test
 
@@ -311,8 +322,8 @@ python -m pytest tests -q
 ```
 
 ```powershell
-curl.exe -H "Authorization: Bearer $env:IGWA_ACCESS_TOKEN" http://127.0.0.1:8000/python/chat/api/conversations
-curl.exe -b "accessToken=$env:IGWA_ACCESS_TOKEN; csrf-token=$env:IGWA_CSRF_TOKEN" -H "X-CSRF-TOKEN: $env:IGWA_CSRF_TOKEN" -H "Origin: $env:IGWA_FRONTEND_ORIGIN" -H "Content-Type: application/json" --data-binary '@chat-request.json' http://127.0.0.1:8000/python/chat/api/v1/chat
+curl.exe -H "Authorization: Bearer $env:IGWA_ACCESS_TOKEN" http://127.0.0.1:8000/python/api/conversations
+curl.exe -b "accessToken=$env:IGWA_ACCESS_TOKEN; csrf-token=$env:IGWA_CSRF_TOKEN" -H "X-CSRF-TOKEN: $env:IGWA_CSRF_TOKEN" -H "Origin: $env:IGWA_FRONTEND_ORIGIN" -H "Content-Type: application/json" --data-binary '@chat-request.json' http://127.0.0.1:8000/python/api/v1/chat
 ```
 
 Use local environment variables for the real access token, CSRF cookie value and one configured frontend origin. Save one of the Postman request bodies to `chat-request.json` for the cookie example. The examples assume the cookie value is unescaped. In Postman, use Authorization ? Bearer Token, or use the cookie jar for the API host with `accessToken` and `csrf-token` plus the matching CSRF header on writes. Swagger's Authorize button supports Bearer tokens. Browser cookie testing in Swagger uses cookies already set for the API host. For the standalone Streamlit app, provide your account access token in the sidebar.

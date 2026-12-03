@@ -12,12 +12,12 @@ from tests.test_chat_history import LEGAL_Q, SECRET, chat, hc, mongo, users  # n
 
 
 @pytest.mark.parametrize(("method", "path"), [
-    ("POST", "/python/chat/api/v1/chat"), ("POST", "/python/chat/api/chat"),
-    ("GET", "/python/chat/api/sessions"), ("GET", "/python/chat/api/sessions/example"),
-    ("GET", "/python/chat/api/csrf-token"), ("GET", "/python/chat/api/conversations"),
-    ("GET", "/python/chat/api/conversations/example"),
-    ("GET", "/python/chat/api/conversations/example/messages"),
-    ("PATCH", "/python/chat/api/conversations/example"), ("DELETE", "/python/chat/api/conversations/example"),
+    ("POST", "/python/api/v1/chat"), ("POST", "/python/api/chat"),
+    ("GET", "/python/api/sessions"), ("GET", "/python/api/sessions/example"),
+    ("GET", "/python/api/csrf-token"), ("GET", "/python/api/conversations"),
+    ("GET", "/python/api/conversations/example"),
+    ("GET", "/python/api/conversations/example/messages"),
+    ("PATCH", "/python/api/conversations/example"), ("DELETE", "/python/api/conversations/example"),
 ])
 def test_business_routes_authenticate_before_parsing_or_using_resources(hc, method, path, monkeypatch):
     def unexpected(*args, **kwargs):
@@ -36,7 +36,7 @@ def test_business_routes_authenticate_before_parsing_or_using_resources(hc, meth
 def test_required_jwt_claim_types(hc, overrides):
     claims = {"sub": str(hc.users["alice"]), "exp": 9999999999, **overrides}
     token = jwt.encode(claims, SECRET, algorithm="HS256")
-    assert hc.get("/python/chat/api/sessions", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+    assert hc.get("/python/api/sessions", headers={"Authorization": f"Bearer {token}"}).status_code == 401
 
 
 def test_diary_jwt_configuration_verifies_type_issuer_audience_and_other_claims(hc, monkeypatch):
@@ -53,7 +53,7 @@ def test_diary_jwt_configuration_verifies_type_issuer_audience_and_other_claims(
 
     def status(payload):
         token = jwt.encode(payload, SECRET, algorithm="HS256")
-        return hc.get("/python/chat/api/sessions", headers={"Authorization": f"Bearer {token}"}).status_code
+        return hc.get("/python/api/sessions", headers={"Authorization": f"Bearer {token}"}).status_code
 
     assert status(claims) == 200
     for replacement in ({"kind": "refresh"}, {"iss": "wrong"}, {"aud": "wrong"}):
@@ -69,19 +69,19 @@ def test_file_session_ownership_and_cache_isolation(hc, monkeypatch):
     # Deliberately use the same session ID in separate user namespaces.
     monkeypatch.setattr(service, "_generate_session_id", lambda: "same-session")
     alice, bob = hc.alice, hc.bob
-    path = "/python/chat/api/sessions/same-session"
+    path = "/python/api/sessions/same-session"
 
-    first = hc.post("/python/chat/api/chat", json={"query": LEGAL_Q, "source": "Alice private FIR facts"}, headers=alice)
+    first = hc.post("/python/api/chat", json={"query": LEGAL_Q, "source": "Alice private FIR facts"}, headers=alice)
     assert first.json()["session_id"] == "same-session"
     assert hc.get(path, headers=alice).headers["cache-control"] == "private, no-store"
-    assert "Alice private FIR facts" in hc.get("/python/chat/api/sessions", headers=alice).text
-    assert hc.get("/python/chat/api/sessions", headers=bob).json() == {"sessions": []}
+    assert "Alice private FIR facts" in hc.get("/python/api/sessions", headers=alice).text
+    assert hc.get("/python/api/sessions", headers=bob).json() == {"sessions": []}
     assert hc.get(path, headers=bob).status_code == 404
     assert chat(hc, bob, session_id="same-session").status_code == 404
 
-    hc.post("/python/chat/api/chat", json={"query": LEGAL_Q, "source": "Bob private FIR facts"}, headers=bob)
-    assert "Bob private FIR facts" in hc.get("/python/chat/api/sessions", headers=bob).text
-    assert "Alice private FIR facts" not in hc.get("/python/chat/api/sessions", headers=bob).text
+    hc.post("/python/api/chat", json={"query": LEGAL_Q, "source": "Bob private FIR facts"}, headers=bob)
+    assert "Bob private FIR facts" in hc.get("/python/api/sessions", headers=bob).text
+    assert "Alice private FIR facts" not in hc.get("/python/api/sessions", headers=bob).text
     assert chat(hc, bob, session_id="same-session").status_code == 200
     assert "Alice private FIR facts" not in str(FakeRag.last)
 
@@ -91,10 +91,10 @@ def test_ownerless_legacy_records_and_client_user_ids_cannot_grant_access(hc, mo
     root.mkdir()
     (root / "old.json").write_text('{"source":"private legacy content"}', encoding="utf-8")
     missing_owner = mongo["conversations"].insert_one({"is_deleted": False}).inserted_id
-    assert hc.get("/python/chat/api/sessions/old", headers=hc.alice).status_code == 404
-    assert hc.get(f"/python/chat/api/conversations/{missing_owner}", headers=hc.alice).status_code == 404
+    assert hc.get("/python/api/sessions/old", headers=hc.alice).status_code == 404
+    assert hc.get(f"/python/api/conversations/{missing_owner}", headers=hc.alice).status_code == 404
     assert chat(hc, hc.alice, user_id=str(hc.users["bob"])).status_code == 422
-    assert hc.get("/python/chat/api/conversations", headers={
+    assert hc.get("/python/api/conversations", headers={
         **hc.alice, "X-User-ID": str(hc.users["bob"]),
     }, params={"user_id": str(hc.users["bob"])}).json()["data"]["conversations"] == []
 
@@ -118,7 +118,7 @@ def test_case_and_evidence_references_scope_chat_and_recheck_access(hc, mongo, m
     assert chat(hc, hc.bob, case_id=cid).status_code == 404
     assert chat(hc, hc.bob, document_id=str(evidence)).status_code == 404
     assert chat(hc, hc.bob, document_id="private/FIR.pdf").status_code == 404
-    assert hc.get(f"/python/chat/api/documents/{evidence}", headers=hc.bob).status_code == 404
+    assert hc.get(f"/python/api/documents/{evidence}", headers=hc.bob).status_code == 404
     assert mongo["conversations"].count_documents({}) == 0
 
     response = chat(hc, hc.alice, document_id="EVD-123", source="Alice private FIR facts")
@@ -127,20 +127,20 @@ def test_case_and_evidence_references_scope_chat_and_recheck_access(hc, mongo, m
     conversation_id = response.json()["conversation_id"]
     monkeypatch.setenv("CHAT_HISTORY_ENABLED", "false")
     get_settings.cache_clear()
-    session = hc.post("/python/chat/api/chat", headers=hc.alice, json={"query": LEGAL_Q, "case_id": cid}).json()["session_id"]
+    session = hc.post("/python/api/chat", headers=hc.alice, json={"query": LEGAL_Q, "case_id": cid}).json()["session_id"]
     monkeypatch.setenv("CHAT_HISTORY_ENABLED", "true")
     get_settings.cache_clear()
     mongo["evidences"].update_one({"_id": evidence}, {"$set": {"deletedAt": True}})
-    assert hc.get(f"/python/chat/api/conversations/{conversation_id}/messages", headers=hc.alice).status_code == 404
-    assert hc.get("/python/chat/api/conversations", headers=hc.alice).json()["data"]["conversations"] == []
-    assert hc.get(f"/python/chat/api/sessions/{session}", headers=hc.alice).status_code == 200
+    assert hc.get(f"/python/api/conversations/{conversation_id}/messages", headers=hc.alice).status_code == 404
+    assert hc.get("/python/api/conversations", headers=hc.alice).json()["data"]["conversations"] == []
+    assert hc.get(f"/python/api/sessions/{session}", headers=hc.alice).status_code == 200
 
     mongo["cases"].update_one({"_id": case}, {"$unset": {"createdById": ""}})
     assert chat(hc, hc.alice, session_id=session).status_code == 404
-    assert hc.get("/python/chat/api/sessions", headers=hc.alice).json() == {"sessions": []}
+    assert hc.get("/python/api/sessions", headers=hc.alice).json() == {"sessions": []}
     # Case Diary permits an explicit assignment on a legacy case.
     assert chat(hc, hc.bob, case_id=cid).status_code == 200
-    assert hc.get(f"/python/chat/api/conversations/{conversation_id}", headers=hc.bob).status_code == 404
+    assert hc.get(f"/python/api/conversations/{conversation_id}", headers=hc.bob).status_code == 404
 
 
 def test_rag_excludes_private_files_from_fresh_incremental_and_cached_retrieval(tmp_path, monkeypatch):

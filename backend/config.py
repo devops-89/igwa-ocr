@@ -12,7 +12,7 @@ except ImportError:
     pass
 
 
-API_PREFIX = "/python/chat"
+API_PREFIX = "/python"
 
 
 def _env_bool(name: str, default: bool) -> bool:

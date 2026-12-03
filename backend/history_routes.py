@@ -15,7 +15,7 @@ from backend.history_schema import (
 
 router = APIRouter(
     prefix="/api/conversations", tags=["conversations"],
-    responses=AUTH_RESPONSES, route_class=AuthenticatedRoute,
+    responses={**AUTH_RESPONSES, 409: {"description": "Stored conversation identifier is inconsistent"}}, route_class=AuthenticatedRoute,
 )
 
 

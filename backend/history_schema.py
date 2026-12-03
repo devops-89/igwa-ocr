@@ -37,7 +37,7 @@ class ConversationOut(BaseModel):
     message_count: int = 0
     created_at: datetime
     updated_at: datetime
-    last_message_at: datetime
+    last_message_at: datetime | None
 
 
 class ConversationListData(BaseModel):

@@ -119,7 +119,7 @@ class ChatRequest(BaseModel):
     # Persistent history (authenticated requests only). Omit conversation_id to start a new conversation.
     conversation_id: SkipValidation[str | None] = Field(
         default=None,
-        description="Existing conversation ObjectId. Null or omission starts a new conversation.",
+        description="Owned chatbot, OCR, or Case Diary conversation ObjectId. Null or omission starts a new conversation when history is enabled.",
     )
 
     # Client-generated idempotency key: retrying with the same value never duplicates messages.

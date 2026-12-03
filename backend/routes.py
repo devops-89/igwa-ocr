@@ -44,7 +44,8 @@ def require_api_key(
 
 chat_router = APIRouter(
     tags=["chat"], dependencies=[Depends(require_api_key)],
-    responses=AUTH_RESPONSES, route_class=AuthenticatedRoute,
+    responses={**AUTH_RESPONSES, 409: {"description": "Identifier, association or retry conflict"}},
+    route_class=AuthenticatedRoute,
 )
 session_router = APIRouter(
     prefix="/api/sessions",
@@ -74,6 +75,10 @@ def _dispatch_chat(payload: ChatRequest, request: Request, user: AuthenticatedUs
 
 @chat_router.post(
     "/api/v1/chat",
+    description=(
+        "Create with a null or omitted conversation_id, or continue an owned chatbot, OCR or Case Diary "
+        "conversation. MongoDB chat returns conversation_id and automatically loads authorized OCR context."
+    ),
     openapi_extra=csrf.WRITE_OPENAPI,
     response_model=ChatResponse,
     response_model_exclude_none=True,
@@ -110,6 +115,10 @@ def chat_v1(
 
 @chat_router.post(
     "/api/chat",
+    description=(
+        "Create with a null or omitted conversation_id, or continue an owned chatbot, OCR or Case Diary "
+        "conversation. MongoDB chat returns conversation_id and automatically loads authorized OCR context."
+    ),
     openapi_extra=csrf.WRITE_OPENAPI,
     response_model=ChatResponse,
     response_model_exclude_none=True,
@@ -155,10 +164,6 @@ def create_app() -> FastAPI:
         ),
         version="1.0.0",
         lifespan=lifespan,
-        docs_url=f"{API_PREFIX}/docs",
-        redoc_url=f"{API_PREFIX}/redoc",
-        openapi_url=f"{API_PREFIX}/openapi.json",
-        swagger_ui_oauth2_redirect_url=f"{API_PREFIX}/docs/oauth2-redirect",
     )
 
     settings = get_settings()
