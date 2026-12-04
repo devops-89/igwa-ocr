@@ -168,7 +168,12 @@ def list_messages(
         docs, next_cursor, has_more = repo.list_messages(
             user.user_id, conversation["_id"], limit=size, cursor=cursor
         )
-    return {"messages": [message_public(d) for d in docs], "next_cursor": next_cursor, "has_more": has_more}
+        view = HistoryView(repo, user.user_id, "")
+        messages = [
+            {**message_public(doc), "data": view.message_data(conversation.get("case_id"), doc)}
+            for doc in docs
+        ]
+    return {"messages": messages, "next_cursor": next_cursor, "has_more": has_more}
 
 
 def rename_conversation(user: AuthenticatedUser, conversation_id: str, title: str) -> dict[str, Any]:

@@ -85,6 +85,7 @@ def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, 
     case_id = str(case["_id"])
     diary = diary_history.DiaryHistory.resolve(owner, output.conversation_id, case=case)
     evidence = mongo.evidences.insert_one({"caseId": case_id}).inserted_id
+    diary_id = str(mongo.case_diaries.insert_one({"caseId": case_id, "diaryNo": 1}).inserted_id)
     operations = [
         ("generation", ("text", "diary_generated"), {"case_id": case_id}),
         ("progress", ("progress_request", "progress_added"), {"case_id": case_id}),
@@ -94,21 +95,37 @@ def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, 
     for operation_id, (request_type, result_type), refs in operations:
         assert diary.record(operation_id, case_id, [
             ("user", request_type, operation_id, refs, {}),
-            ("assistant", result_type, f"{operation_id} completed", refs, {}),
+            ("assistant", result_type, f"{operation_id} completed", {**refs, "diary_id": diary_id}, {}),
         ])
 
-    timeline_path = f"/python/chat/conversations/{output.conversation_id}/messages?format=raw"
+    assert diary.record_paraphrase("rewrite-1", "Original text.", "Rewritten text.") == "Rewritten text."
+    flutter_path = f"/python/chat/conversations/{output.conversation_id}/messages"
+    timeline_path = f"{flutter_path}?format=raw"
     timeline = hc.get(timeline_path, headers=hc.alice).json()["data"]["messages"]
     assert [row["type"] for row in timeline] == [
         "file_upload", "ocr_result", "text", "text", "text", "diary_generated", "progress_request",
-        "progress_added", "evidence_upload", "evidence_added", "text", "diary_locked",
+        "progress_added", "evidence_upload", "evidence_added", "text", "diary_locked", "paraphrase", "paraphrase",
     ]
-    assert [row["sequence_number"] for row in timeline] == list(range(1, 13))
+    assert [row["sequence_number"] for row in timeline] == list(range(1, 15))
+    assert [row["content"] for row in timeline[-2:]] == ["Original text.", "Rewritten text."]
+    assert [row["source"] for row in timeline[-2:]] == ["paraphrase", "paraphrase"]
+    page = hc.get(flutter_path, params={"format": "raw", "limit": 2}, headers=hc.alice).json()["data"]
+    assert page["messages"] == timeline[-2:]
+    older = hc.get(flutter_path, params={"format": "raw", "limit": 2, "cursor": page["next_cursor"]}, headers=hc.alice)
+    assert older.json()["data"]["messages"] == timeline[-4:-2]
+    detail = hc.get(flutter_path, headers=hc.alice).json()["data"]
+    assert [turn["action"] for turn in detail["turns"]] == [
+        "ocr", "chat", "create_case_diary", "case_progress", "upload_evidence", "paraphrase",
+    ]
+    turn = detail["turns"][-1]
+    assert turn["request"]["text"] == "Original text."
+    assert turn["response"]["data"]["paraphrased_text"] == "Rewritten text."
+    assert hc.get(flutter_path, headers=hc.bob).status_code == 404
     assert timeline[1]["data"]["metadata_status"] == "completed"
     assert hc.get(timeline_path, headers=hc.bob).status_code == 404
     assert mongo.conversations.count_documents({}) == 1
     doc = mongo.conversations.find_one()
-    assert doc["case_id"] == case_id and doc["document_id"] is None and doc["message_count"] == 12
+    assert doc["case_id"] == case_id and doc["document_id"] is None and doc["message_count"] == 14
     assert mongo.ocr_documents.find_one({"document_id": doc_id}) == stored_ocr
 
     diary_first = diary_history.DiaryHistory.resolve(owner, None, case=case)

@@ -17,11 +17,16 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
     assert query["turns"][0]["response"]["answer"]
 
     owner = str(hc.users["alice"])
+    blob = "https://test.public.blob.vercel-storage.com"
+    case_url = f"{blob}/cases/fir-05-case.pdf"
+    url = f"{blob}/diaries/fir-05-current.pdf"
+    evidence_url = f"{blob}/evidences/photo-upload-id.jpg"
     case = mongo.cases.insert_one({"createdById": owner, "title": {"en": "Case"},
-                                   "firNumber": "FIR/05", "legalSections": "BNS 103"}).inserted_id
+                                   "firNumber": "FIR/05", "legalSections": "BNS 103", "casePdfUrl": case_url}).inserted_id
     case_id = str(case)
-    diary = mongo.case_diaries.insert_one({"caseId": case_id, "diaryNo": 1, "contentRevision": 3}).inserted_id
-    url = f"https://diary.example.test/python/api/download-pdf/{diary}?v=3"
+    diary = mongo.case_diaries.insert_one({"caseId": case_id, "diaryNo": 1, "contentRevision": 3,
+                                          "pdfRevision": 3, "pdfUrl": url}).inserted_id
+    old_url = f"https://diary.example.test/python/api/download-pdf/{diary}?v=2"
     at = datetime(2026, 12, 4, 5, 8, 10, tzinfo=timezone.utc)
     oid = mongo.conversations.insert_one({
         "user_id": owner, "case_id": case_id, "title": "Case", "is_deleted": False,
@@ -37,13 +42,13 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
     evidence = mongo.evidences.insert_one({
         "caseId": case_id, "diaryId": str(diary), "evidenceId": "EVD-1",
         "evidenceCategory": "PHOTOGRAPH", "originalFilename": "photo.jpg", "localPath": "private/path",
-        "blobUrl": "https://private.example.test/object",
+        "blobUrl": evidence_url, "url": "https://diary.example.test/old-evidence-url",
     }).inserted_id
     for n, (kind, data, references, submitted) in enumerate([
         ("ocr_result", {}, {"ocr_document_id": "doc", "job_id": "job"}, {}),
-        ("diary_generated", {"diary_number": "01"}, refs, {}),
-        ("paraphrase_result", {"paraphrased_text": "Rephrased."}, {}, {"text": "Draft."}),
-        ("progress_added", {}, {**refs, "entry_id": "entry"}, {}),
+        ("diary_generated", {"diary_number": "01", "pdf_download_url": old_url}, refs, {}),
+        ("paraphrase", {"paraphrased_text": "Rephrased."}, {}, {"text": "Draft."}),
+        ("progress_added", {"pdf_download_url": f"{blob}/cases/retired.pdf"}, {**refs, "entry_id": "entry"}, {}),
         ("evidence_added", {"evidence": [{"evidence_id": "EVD-1"}]}, refs,
          {"files": [{"filename": "photo.jpg", "category": "PHOTOGRAPH"}]}),
     ]):
@@ -76,6 +81,7 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
     assert response.status_code == 200, response.text
     detail = response.json()["data"]
     assert detail["id"] == cid and detail["diary_id"] == str(diary)
+    assert detail["case_data"]["casePdfUrl"] == case_url
     assert detail["case_data"]["legalSections"] == ["BNS 103"]
     assert [turn["action"] for turn in detail["turns"]] == [
         "ocr", "create_case_diary", "paraphrase", "case_progress", "upload_evidence",
@@ -86,11 +92,30 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
     assert detail["turns"][3]["response"]["entry_id"] == "entry"
     assert detail["turns"][4]["request"]["evidence_category"] == ["PHOTOGRAPH"]
     item = detail["turns"][4]["response"]["evidence"][0]
-    assert item["url"] == f"https://diary.example.test/python/api/evidence/{evidence}/file"
+    assert item["url"] == evidence_url
     assert "localPath" not in item and "blobUrl" not in item
     assert hc.get(f"{ROOT}/{cid}/messge", headers=hc.alice).json() == response.json()
     assert hc.get(f"{ROOT}/{cid}/messages", headers=hc.bob).status_code == 404
     assert hc.get(ROOT, headers=hc.bob).json()["data"] == []
+    raw = hc.get(f"{ROOT}/{cid}/messages", params={"format": "raw"}, headers=hc.alice).json()["data"]
+    raw_pdfs = {msg["type"]: msg["data"].get("pdf_download_url") for msg in raw["messages"]}
+    assert raw_pdfs["diary_generated"] == url
+    assert raw_pdfs["progress_added"] == case_url
+    mongo.evidences.update_one({"_id": evidence}, {"$set": {
+        "blobUrl": "https://test.private.blob.vercel-storage.com/photo.jpg",
+    }})
+    mongo.case_diaries.update_one({"_id": diary}, {"$set": {"contentRevision": 4}})
+    detail = hc.get(f"{ROOT}/{cid}/messages", headers=hc.alice).json()["data"]
+    assert detail["latest_diary_url"] is None
+    assert detail["turns"][1]["response"]["pdf_download_url"] is None
+    assert detail["turns"][4]["response"]["evidence"][0]["url"] == (
+        f"https://diary.example.test/python/api/evidence/{evidence}/file"
+    )
+    updated_url = f"{blob}/diaries/fir-05-republished.pdf"
+    mongo.case_diaries.update_one({"_id": diary}, {"$set": {"pdfRevision": 4, "pdfUrl": updated_url}})
+    detail = hc.get(f"{ROOT}/{cid}/messages", headers=hc.alice).json()["data"]
+    assert detail["latest_diary_url"] == updated_url
+    assert detail["turns"][1]["response"]["pdf_download_url"] == updated_url
     mongo.cases.update_one({"_id": case}, {"$set": {"createdById": str(hc.users["bob"])}})
     assert hc.get(f"{ROOT}/{cid}/messages", headers=hc.alice).status_code == 404
     assert cid not in {item["conversation_id"] for item in hc.get(ROOT, headers=hc.alice).json()["data"]}

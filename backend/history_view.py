@@ -3,6 +3,7 @@
 from datetime import timezone
 from functools import lru_cache
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from bson import ObjectId
 from pydantic import BaseModel
@@ -64,7 +65,20 @@ def _localized(value):
     return value
 
 
-def _case_data(case, url):
+def _public_blob_url(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme == "https" and parsed.hostname == parsed.netloc.lower()
+                and parsed.hostname.endswith(".public.blob.vercel-storage.com") and parsed.path):
+            return value
+    except ValueError:
+        pass
+    return None
+
+
+def _case_data(case):
     fields = (
         "status", "title", "firNumber", "firDate", "firDocument", "policeStation", "district",
         "firRegisteredBy", "accusedPersons", "legalSections", "incidentDate", "incidentLocation",
@@ -81,7 +95,7 @@ def _case_data(case, url):
         value = data[field]
         if hasattr(value, "isoformat"):
             data[field] = value.isoformat()[:10]
-    return {"id": str(case["_id"]), **data, "casePdfUrl": url}
+    return {"id": str(case["_id"]), **data, "casePdfUrl": _public_blob_url(case.get("casePdfUrl"))}
 
 
 class HistoryView:
@@ -106,16 +120,54 @@ class HistoryView:
         if diary_id is not None:
             scope["_id"] = ObjectId(diary_id)
         return self.repo.database.case_diaries.find_one(
-            scope, {"contentRevision": 1, "pdfRevision": 1, "diaryNo": 1, "diaryDate": 1},
+            scope, {"contentRevision": 1, "pdfRevision": 1, "pdfUrl": 1, "downloadUrl": 1,
+                    "diaryNo": 1, "diaryDate": 1, "createdAt": 1, "isLocked": 1},
             sort=[("diaryNo", -1), ("_id", -1)],
         )
 
     def diary_url(self, diary):
         if not diary:
             return None
-        revision = diary.get("contentRevision", diary.get("pdfRevision"))
-        url = f"{self.base_url}/python/api/download-pdf/{diary['_id']}"
-        return f"{url}?v={revision}" if isinstance(revision, int) else url
+        url = _public_blob_url(diary.get("pdfUrl")) or _public_blob_url(diary.get("downloadUrl"))
+        if not url:
+            return None
+        if "contentRevision" in diary or "pdfRevision" in diary:
+            revision = diary.get("pdfRevision")
+            return url if revision is not None and revision == (diary.get("contentRevision") or 0) else None
+        if diary.get("isLocked"):
+            return url
+        if not diary.get("createdAt"):
+            return None
+        edited = self.repo.database.case_diary_entries.find_one(
+            {"caseDiaryId": str(diary["_id"]), "deletedAt": None,
+             "$or": [{"updatedAt": None}, {"updatedAt": {"$gt": diary["createdAt"]}}]}, {"_id": 1},
+        )
+        return None if edited else url
+
+    def message_data(self, case_id, message):
+        data = dict(message.get("data") or {})
+        refs = message.get("references") or {}
+        url_fields = ("pdf_download_url", "download_url", "diary_pdf_url")
+        if not any(field in data for field in url_fields):
+            return data
+        if message.get("type") not in ("diary_generated", "progress_added", "evidence_added", "diary_locked"):
+            return data
+        case = self.case(case_id) if case_id == refs.get("case_id") else None
+        diary_id = refs.get("diary_id")
+        diary = self.diary(case_id, diary_id) if case and diary_id else None
+        for field in url_fields:
+            if field not in data:
+                continue
+            # The old download-pdf route addresses an individual diary. The Diary
+            # service's other pdf_download_url/download_url values address the case.
+            old_url = data[field]
+            legacy_diary_path = (isinstance(old_url, str) and
+                                 old_url.split("?", 1)[0].endswith(f"/download-pdf/{diary_id}"))
+            if field == "diary_pdf_url" or legacy_diary_path:
+                data[field] = self.diary_url(diary)
+            else:
+                data[field] = _public_blob_url(case.get("casePdfUrl")) if diary else None
+        return data
 
     def summary(self, doc, count, case, diary):
         public = conversation_public(doc)
@@ -154,7 +206,7 @@ class HistoryView:
         summary = self.summary(doc, self.repo.message_count(self.owner, doc["_id"]), case, diary)
         return {
             **summary, "id": summary["conversation_id"], "diary_id": str(diary["_id"]) if diary else None,
-            "case_data": _case_data(case, summary["latest_diary_url"]) if case else None, "turns": turns,
+            "case_data": _case_data(case) if case else None, "turns": turns,
         }
 
     def _evidence(self, case_id, diary_id, summaries):
@@ -167,14 +219,17 @@ class HistoryView:
             return []
         records = self.repo.database.evidences.find(
             {"caseId": case_id, "diaryId": diary_id, "deletedAt": None, "evidenceId": {"$in": ids}},
-            {field: 1 for field in (*fields, "localPath")},
+            {field: 1 for field in (*fields, "localPath", "blobUrl", "url", "fileUrl")},
         )
         items = {}
         for record in records:
             oid = str(record["_id"])
             name = record.get("originalFilename")
-            url = None
-            if record.get("localPath"):
+            stored = record.get("blobUrl")
+            url = _public_blob_url(stored)
+            if not stored:
+                url = _public_blob_url(record.get("url")) or _public_blob_url(record.get("fileUrl"))
+            if not url and record.get("localPath"):
                 url = f"{self.base_url}/python/api/evidence/{oid}/file"
             items[record["evidenceId"]] = {
                 **{field: record[field] for field in fields if field in record},
@@ -225,7 +280,7 @@ class HistoryView:
             diary = self.diary(case_id, refs["diary_id"])
             if diary is None:
                 return None
-            response.update(payload, case_id=case_id, diary_id=str(diary["_id"]),
+            response.update(self.message_data(case_id, message), case_id=case_id, diary_id=str(diary["_id"]),
                             message=message.get("content", ""), pdf_download_url=self.diary_url(diary))
             if kind == "diary_generated":
                 action = "create_case_diary"
