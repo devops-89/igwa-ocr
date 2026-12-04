@@ -48,7 +48,7 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
         ("ocr_result", {}, {"ocr_document_id": "doc", "job_id": "job"}, {}),
         ("diary_generated", {"diary_number": "01", "pdf_download_url": old_url}, refs, {}),
         ("paraphrase", {"paraphrased_text": "Rephrased."}, {}, {"text": "Draft."}),
-        ("progress_added", {"pdf_download_url": f"{blob}/cases/retired.pdf"}, {**refs, "entry_id": "entry"}, {}),
+        ("progress_added", {"pdf_download_url": old_url}, {**refs, "entry_id": "entry"}, {}),
         ("evidence_added", {"evidence": [{"evidence_id": "EVD-1"}]}, refs,
          {"files": [{"filename": "photo.jpg", "category": "PHOTOGRAPH"}]}),
     ]):
@@ -90,6 +90,7 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
     assert detail["turns"][1]["response"]["pdf_download_url"] == url
     assert detail["turns"][2]["request"]["text"] == "Draft."
     assert detail["turns"][3]["response"]["entry_id"] == "entry"
+    assert detail["turns"][3]["response"]["pdf_download_url"] == case_url
     assert detail["turns"][4]["request"]["evidence_category"] == ["PHOTOGRAPH"]
     item = detail["turns"][4]["response"]["evidence"][0]
     assert item["url"] == evidence_url
@@ -112,10 +113,13 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
         f"https://diary.example.test/python/api/evidence/{evidence}/file"
     )
     updated_url = f"{blob}/diaries/fir-05-republished.pdf"
+    updated_case_url = f"{blob}/cases/fir-05-republished.pdf"
+    mongo.cases.update_one({"_id": case}, {"$set": {"casePdfUrl": updated_case_url}})
     mongo.case_diaries.update_one({"_id": diary}, {"$set": {"pdfRevision": 4, "pdfUrl": updated_url}})
     detail = hc.get(f"{ROOT}/{cid}/messages", headers=hc.alice).json()["data"]
     assert detail["latest_diary_url"] == updated_url
     assert detail["turns"][1]["response"]["pdf_download_url"] == updated_url
+    assert detail["turns"][3]["response"]["pdf_download_url"] == updated_case_url
     mongo.cases.update_one({"_id": case}, {"$set": {"createdById": str(hc.users["bob"])}})
     assert hc.get(f"{ROOT}/{cid}/messages", headers=hc.alice).status_code == 404
     assert cid not in {item["conversation_id"] for item in hc.get(ROOT, headers=hc.alice).json()["data"]}

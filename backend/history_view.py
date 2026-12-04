@@ -163,7 +163,7 @@ class HistoryView:
             old_url = data[field]
             legacy_diary_path = (isinstance(old_url, str) and
                                  old_url.split("?", 1)[0].endswith(f"/download-pdf/{diary_id}"))
-            if field == "diary_pdf_url" or legacy_diary_path:
+            if field == "diary_pdf_url" or (legacy_diary_path and message.get("type") != "progress_added"):
                 data[field] = self.diary_url(diary)
             else:
                 data[field] = _public_blob_url(case.get("casePdfUrl")) if diary else None
@@ -280,8 +280,11 @@ class HistoryView:
             diary = self.diary(case_id, refs["diary_id"])
             if diary is None:
                 return None
+            case = self.case(case_id)
+            pdf_url = (_public_blob_url(case.get("casePdfUrl")) if kind == "progress_added"
+                       else self.diary_url(diary))
             response.update(self.message_data(case_id, message), case_id=case_id, diary_id=str(diary["_id"]),
-                            message=message.get("content", ""), pdf_download_url=self.diary_url(diary))
+                            message=message.get("content", ""), pdf_download_url=pdf_url)
             if kind == "diary_generated":
                 action = "create_case_diary"
                 response["case_diary"] = {"diary_number": payload.get("diary_number"), "entries": []}
