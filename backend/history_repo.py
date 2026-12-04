@@ -22,6 +22,7 @@ from pymongo.errors import DuplicateKeyError
 
 from backend.db import CONVERSATIONS, MESSAGES
 from backend.history_schema import MessageRole, MessageSource, MessageStatus, MessageType
+from backend.resource_access import _case_filter
 from backend.service import APIError
 
 __all__ = ["DuplicateKeyError", "HistoryRepo", "parse_object_id", "utcnow"]
@@ -37,6 +38,12 @@ def _aware(value: datetime | None) -> datetime | None:
     if value is not None and value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value
+
+
+def _fir_number(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"^fir\s*[:#/-]?\s*", "", value.strip(), flags=re.IGNORECASE).replace(" ", "").casefold()
 
 
 def parse_object_id(value: str | None, *, code: str = "conversation_not_found") -> ObjectId:
@@ -258,6 +265,50 @@ class HistoryRepo:
         return self.messages.count_documents({
             "conversation_id": conversation_id, "user_id": user_id, "status": "completed",
         })
+
+    def fir_ocr_metadata(self, user_id: str, conversation_cases: dict[ObjectId, str]) -> dict[ObjectId, dict]:
+        if not conversation_cases:
+            return {}
+        messages = self.messages.find(
+            {"conversation_id": {"$in": list(conversation_cases)}, "user_id": user_id,
+             "source": "ocr", "role": "assistant", "type": "ocr_result", "status": "completed"},
+            {"conversation_id": 1, "references": 1},
+        ).sort("sequence_number", 1)
+        references = []
+        for message in messages:
+            refs = message.get("references") or {}
+            document_id, job_id = refs.get("ocr_document_id"), refs.get("job_id")
+            if isinstance(document_id, str) and document_id and isinstance(job_id, str) and job_id:
+                references.append((message["conversation_id"], document_id, job_id))
+        if not references:
+            return {}
+
+        cases = self.database.cases.find(
+            {"_id": {"$in": [ObjectId(case_id) for case_id in set(conversation_cases.values())]},
+             **_case_filter(user_id)}, {"firNumber": 1},
+        )
+        fir_numbers = {str(case["_id"]): _fir_number(case.get("firNumber")) for case in cases}
+        documents = self.database.ocr_documents.find(
+            {"document_id": {"$in": list({document_id for _, document_id, _ in references})},
+             "user_id": user_id, "status": "completed", "deleted_at": None, "isFir": True},
+            {"conversation_id": 1, "document_id": 1, "job_id": 1,
+             "metadata.title": 1, "metadata.complainant_name": 1, "metadata.fir_number": 1},
+        )
+        by_reference = {
+            (doc.get("conversation_id"), doc["document_id"], doc.get("job_id")): doc.get("metadata") or {}
+            for doc in documents
+        }
+        result = {}
+        for conversation_id, document_id, job_id in references:
+            metadata = by_reference.get((str(conversation_id), document_id, job_id))
+            expected = fir_numbers.get(conversation_cases[conversation_id])
+            if metadata is None or expected is None:
+                continue
+            detected = _fir_number(metadata.get("fir_number"))
+            if expected and detected and expected != detected:
+                continue
+            result.setdefault(conversation_id, metadata)
+        return result
 
     def message_counts(self, user_id: str, conversation_ids: list[ObjectId]) -> dict[ObjectId, int]:
         return {

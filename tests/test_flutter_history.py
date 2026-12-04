@@ -69,6 +69,7 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
     listed = {item["conversation_id"]: item for item in result["data"]}
     assert listed[cid] == {
         "conversation_id": cid, "chat_type": "case_diary", "title": "Case", "case_id": case_id,
+        "case_title": None, "complainant_name": None,
         "fir_number": "FIR/05", "latest_diary_url": url, "message_count": 10,
         "created_at": "2026-12-04T05:08:10.000Z", "updated_at": "2026-12-04T05:08:10.000Z",
     }
@@ -123,3 +124,65 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
     mongo.cases.update_one({"_id": case}, {"$set": {"createdById": str(hc.users["bob"])}})
     assert hc.get(f"{ROOT}/{cid}/messages", headers=hc.alice).status_code == 404
     assert cid not in {item["conversation_id"] for item in hc.get(ROOT, headers=hc.alice).json()["data"]}
+
+
+def test_conversation_list_batches_owned_fir_metadata(hc, mongo, monkeypatch):
+    owner = str(hc.users["alice"])
+    case_id = str(mongo.cases.insert_one({"createdById": owner, "firNumber": "FIR 05/26"}).inserted_id)
+    now = datetime(2026, 12, 4, tzinfo=timezone.utc)
+    case_chat, other_case_chat, query_chat = mongo.conversations.insert_many([
+        {"user_id": owner, "case_id": association, "title": "My chat title", "is_deleted": False,
+         "created_at": now, "updated_at": now, "last_message_at": now}
+        for association in (case_id, case_id, None)
+    ]).inserted_ids
+    expected = {"title": "  चोरी की प्राथमिकी  ", "complainant_name": "सीमा देवी", "fir_number": "05/26"}
+    uploads = [
+        (case_chat, case_chat, str(hc.users["bob"]), {"title": "Other owner's FIR"}, True),
+        (case_chat, other_case_chat, owner, {"title": "Wrong conversation"}, True),
+        (case_chat, case_chat, owner, {"title": "Wrong FIR", "fir_number": "04/26"}, True),
+        (case_chat, case_chat, owner, {"title": "Non-FIR upload"}, False),
+        (case_chat, case_chat, owner, expected, True),
+        (other_case_chat, other_case_chat, owner, {"title": "English title"}, True),
+        (query_chat, query_chat, owner, {"title": "Unassociated FIR"}, True),
+    ]
+    for sequence, (conversation, stored_conversation, document_owner, metadata, is_fir) in enumerate(uploads):
+        document_id = f"document-{sequence}"
+        mongo.messages.insert_one({
+            "conversation_id": conversation, "user_id": owner, "role": "assistant", "source": "ocr",
+            "type": "ocr_result", "status": "completed", "sequence_number": sequence,
+            "request_id": f"ocr/{document_id}",
+            "references": {"ocr_document_id": document_id, "job_id": document_id},
+        })
+        mongo.ocr_documents.insert_one({
+            "document_id": document_id, "job_id": document_id, "user_id": document_owner,
+            "conversation_id": str(stored_conversation), "status": "completed", "isFir": is_fir,
+            "metadata": metadata,
+        })
+
+    lookups = []
+    find = mongo.ocr_documents.find
+
+    def track_lookup(*args, **kwargs):
+        lookups.append(args[0])
+        return find(*args, **kwargs)
+
+    monkeypatch.setattr(mongo.ocr_documents, "find", track_lookup)
+    for mode in ("flutter", "raw"):
+        response = hc.get(ROOT, params={"format": mode}, headers=hc.alice)
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        items = data if mode == "flutter" else data["conversations"]
+        by_id = {item["conversation_id"]: item for item in items}
+        assert by_id[str(case_chat)]["title"] == "My chat title"
+        assert by_id[str(case_chat)]["case_title"] == expected["title"]
+        assert by_id[str(case_chat)]["complainant_name"] == expected["complainant_name"]
+        assert by_id[str(other_case_chat)]["case_title"] == "English title"
+        assert by_id[str(other_case_chat)]["complainant_name"] is None
+        assert by_id[str(query_chat)]["case_title"] is None
+        assert by_id[str(query_chat)]["complainant_name"] is None
+
+    assert len(lookups) == 2
+    assert all(query["user_id"] == owner and "document-6" not in query["document_id"]["$in"] for query in lookups)
+    schemas = hc.get("/openapi.json").json()["components"]["schemas"]
+    for schema in ("ConversationSummaryListItem", "ConversationListItem"):
+        assert {"case_title", "complainant_name"} <= schemas[schema]["properties"].keys()

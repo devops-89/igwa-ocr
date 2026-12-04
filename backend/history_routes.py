@@ -27,7 +27,10 @@ def _diary_base_url(request: Request) -> str:
     return os.getenv("CHAT_DIARY_API_BASE_URL") or str(request.base_url)
 
 
-@router.get("", response_model=HistoryListEnvelope | ConversationListEnvelope, response_model_exclude_unset=True)
+@router.get(
+    "", response_model=HistoryListEnvelope | ConversationListEnvelope, response_model_exclude_unset=True,
+    description="Lists conversations with the case title and complainant name from associated FIR OCR metadata when available.",
+)
 def list_conversations(
     request: Request,
     format: Literal["flutter", "raw"] = Query(default="flutter"),

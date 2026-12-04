@@ -105,9 +105,15 @@ def list_conversations(
             case_ids=allowed_case_ids(user.user_id), visible=lambda doc: _references_visible(user, doc),
         )
         counts = repo.message_counts(user.user_id, [doc["_id"] for doc in docs]) if docs else {}
+        metadata = repo.fir_ocr_metadata(user.user_id, {doc["_id"]: doc["case_id"] for doc in docs if doc.get("case_id")})
+
+        def ocr_fields(doc):
+            fields = metadata.get(doc["_id"], {})
+            return {"case_title": fields.get("title"), "complainant_name": fields.get("complainant_name")}
+
         if base_url is None:
             conversations = [
-                {**conversation_public(doc), "message_count": counts.get(doc["_id"], 0)}
+                {**conversation_public(doc), "message_count": counts.get(doc["_id"], 0), **ocr_fields(doc)}
                 for doc in docs
             ]
         else:
@@ -118,7 +124,7 @@ def list_conversations(
                 if doc.get("case_id") and case is None:
                     continue
                 diary = view.diary(str(case["_id"])) if case else None
-                conversations.append(view.summary(doc, counts.get(doc["_id"], 0), case, diary))
+                conversations.append({**view.summary(doc, counts.get(doc["_id"], 0), case, diary), **ocr_fields(doc)})
     return {
         "conversations": conversations,
         "next_cursor": next_cursor,

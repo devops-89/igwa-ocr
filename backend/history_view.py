@@ -9,6 +9,7 @@ from bson import ObjectId
 from pydantic import BaseModel
 
 from backend.history_repo import conversation_public
+from backend.history_schema import ConversationCaseMetadata
 from backend.resource_access import _case_filter
 from backend.service import APIError
 
@@ -40,10 +41,14 @@ class ConversationDetail(ConversationSummary):
     turns: list[Turn]
 
 
+class ConversationSummaryListItem(ConversationSummary, ConversationCaseMetadata):
+    pass
+
+
 class HistoryListEnvelope(BaseModel):
     success: bool = True
     status_code: int = 200
-    data: list[ConversationSummary]
+    data: list[ConversationSummaryListItem]
     next_cursor: str | None = None
     has_more: bool = False
 

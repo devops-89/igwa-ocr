@@ -40,8 +40,17 @@ class ConversationOut(BaseModel):
     last_message_at: datetime | None
 
 
+class ConversationCaseMetadata(BaseModel):
+    case_title: str | None = Field(None, description="Title from the associated FIR OCR metadata.")
+    complainant_name: str | None = Field(None, description="Complainant name from the associated FIR OCR metadata.")
+
+
+class ConversationListItem(ConversationOut, ConversationCaseMetadata):
+    pass
+
+
 class ConversationListData(BaseModel):
-    conversations: list[ConversationOut]
+    conversations: list[ConversationListItem]
     next_cursor: str | None = None
     has_more: bool = False
 
