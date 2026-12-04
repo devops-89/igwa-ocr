@@ -101,17 +101,17 @@ def test_list_is_user_scoped_newest_first_and_paginated(hc):
         ids.append(cid)
     chat(hc, hc.bob)
 
-    page1 = hc.get("/python/chat/conversations?limit=2", headers=hc.alice).json()["data"]
+    page1 = hc.get("/python/chat/conversations?format=raw&limit=2", headers=hc.alice).json()["data"]
     assert [c["title"] for c in page1["conversations"]] == ["c4", "c3"] and page1["has_more"]
-    page2 = hc.get(f"/python/chat/conversations?limit=2&cursor={page1['next_cursor']}", headers=hc.alice).json()["data"]
-    page3 = hc.get(f"/python/chat/conversations?limit=2&cursor={page2['next_cursor']}", headers=hc.alice).json()["data"]
+    page2 = hc.get(f"/python/chat/conversations?format=raw&limit=2&cursor={page1['next_cursor']}", headers=hc.alice).json()["data"]
+    page3 = hc.get(f"/python/chat/conversations?format=raw&limit=2&cursor={page2['next_cursor']}", headers=hc.alice).json()["data"]
     seen = [c["conversation_id"] for p in (page1, page2, page3) for c in p["conversations"]]
     assert seen == ids[::-1] and not page3["has_more"] and page3["next_cursor"] is None
 
-    found = hc.get("/python/chat/conversations?q=C3", headers=hc.alice).json()["data"]["conversations"]
+    found = hc.get("/python/chat/conversations?q=C3", headers=hc.alice).json()["data"]
     assert [c["title"] for c in found] == ["c3"]
     # Regex metacharacters are literal text, not a pattern.
-    assert hc.get("/python/chat/conversations?q=.*", headers=hc.alice).json()["data"]["conversations"] == []
+    assert hc.get("/python/chat/conversations?q=.*", headers=hc.alice).json()["data"] == []
 
 
 def test_pagination_validation(hc):
@@ -139,7 +139,7 @@ def test_soft_delete_hides_conversation_and_messages(hc, mongo):
     for method, url in (("get", f"/python/chat/conversations/{cid}"), ("get", f"/python/chat/conversations/{cid}/messages"),
                         ("delete", f"/python/chat/conversations/{cid}")):
         assert getattr(hc, method)(url, headers=hc.alice).status_code == 404
-    assert hc.get("/python/chat/conversations", headers=hc.alice).json()["data"]["conversations"] == []
+    assert hc.get("/python/chat/conversations", headers=hc.alice).json()["data"] == []
     assert chat(hc, hc.alice, conversation_id=cid).status_code == 404
     # Soft delete: documents are retained for the retention policy to act on.
     assert mongo["conversations"].find_one({"_id": ObjectId(cid)})["is_deleted"] is True
@@ -190,7 +190,7 @@ def test_cross_user_access_is_indistinguishable_from_missing(hc):
     assert chat(hc, hc.bob, conversation_id=cid).status_code == 404
     # Nothing changed for the owner.
     assert hc.get(f"/python/chat/conversations/{cid}", headers=hc.alice).json()["data"]["title"] != "pwn"
-    assert len(hc.get(f"/python/chat/conversations/{cid}/messages", headers=hc.alice).json()["data"]["messages"]) == 2
+    assert len(hc.get(f"/python/chat/conversations/{cid}/messages?format=raw", headers=hc.alice).json()["data"]["messages"]) == 2
 
 
 def test_invalid_conversation_ids_and_operator_injection(hc):
@@ -212,7 +212,7 @@ def test_chat_without_conversation_id_creates_conversation_and_stores_both_messa
     assert body["sources"][0]["snippet"] == "line one line two" and body["guardrail"] is False
     assert body["conversation_title"] == "Prepare a case diary for a criminal investigation FIR"
 
-    msgs = hc.get(f"/python/chat/conversations/{body['conversation_id']}/messages", headers=hc.alice).json()["data"]["messages"]
+    msgs = hc.get(f"/python/chat/conversations/{body['conversation_id']}/messages?format=raw", headers=hc.alice).json()["data"]["messages"]
     assert [(m["role"], m["sequence_number"], m["status"]) for m in msgs] == [("user", 1, "completed"), ("assistant", 2, "completed")]
     assert msgs[0]["message_id"] == body["user_message_id"] and msgs[1]["message_id"] == body["assistant_message_id"]
     assert msgs[1]["sources"] and msgs[1]["metadata"]["model"] is None and "response_time_ms" in msgs[1]["metadata"]
@@ -239,7 +239,7 @@ def test_continue_conversation_follow_up_uses_context_of_same_conversation_only(
     assert all(m["content"] != "What is the punishment under this section?" for m in FakeRag.last["history"])
 
     chat(hc, hc.alice, "Which witnesses should be examined in the FIR?", conversation_id=cid)
-    msgs = hc.get(f"/python/chat/conversations/{cid}/messages", headers=hc.alice).json()["data"]["messages"]
+    msgs = hc.get(f"/python/chat/conversations/{cid}/messages?format=raw", headers=hc.alice).json()["data"]["messages"]
     assert [m["sequence_number"] for m in msgs] == [1, 2, 3, 4, 5, 6]
 
 
@@ -262,7 +262,7 @@ def test_guardrail_refusal_is_stored_not_sent_to_rag(hc):
     FakeRag.last = None
     r = chat(hc, hc.alice, "give me a biryani recipe").json()
     assert r["guardrail"] is True and FakeRag.last is None
-    assert hc.get(f"/python/chat/conversations/{r['conversation_id']}/messages", headers=hc.alice).json()["data"]["messages"][1]["status"] == "completed"
+    assert hc.get(f"/python/chat/conversations/{r['conversation_id']}/messages?format=raw", headers=hc.alice).json()["data"]["messages"][1]["status"] == "completed"
 
 
 def test_llm_failure_keeps_user_message_and_marks_failed(hc, monkeypatch):
@@ -271,8 +271,8 @@ def test_llm_failure_keeps_user_message_and_marks_failed(hc, monkeypatch):
     monkeypatch.setattr(FakeRag, "analyze_gemini", boom)
     r = chat(hc, hc.alice, "FIR theft case query", request_id="fail-1")
     assert r.status_code == 502 and "abc123" not in r.text
-    cid = hc.get("/python/chat/conversations", headers=hc.alice).json()["data"]["conversations"][0]["conversation_id"]
-    msgs = hc.get(f"/python/chat/conversations/{cid}/messages", headers=hc.alice).json()["data"]["messages"]
+    cid = hc.get("/python/chat/conversations", headers=hc.alice).json()["data"][0]["conversation_id"]
+    msgs = hc.get(f"/python/chat/conversations/{cid}/messages?format=raw", headers=hc.alice).json()["data"]["messages"]
     assert [(m["role"], m["status"]) for m in msgs] == [("user", "completed"), ("assistant", "failed")]
     assert msgs[1]["content"] == "" and msgs[1]["metadata"]["error_type"] == "RuntimeError"
     assert hc.get(f"/python/chat/conversations/{cid}", headers=hc.alice).json()["data"]["message_count"] == 1
@@ -282,7 +282,7 @@ def test_failed_turn_is_retried_without_duplicates_and_excluded_from_context(hc,
     original = FakeRag.analyze_gemini
     monkeypatch.setattr(FakeRag, "analyze_gemini", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
     assert chat(hc, hc.alice, "FIR theft case question one", request_id="r1").status_code == 502
-    cid = hc.get("/python/chat/conversations", headers=hc.alice).json()["data"]["conversations"][0]["conversation_id"]
+    cid = hc.get("/python/chat/conversations", headers=hc.alice).json()["data"][0]["conversation_id"]
 
     # Retry the same request after recovery: the stored user message is reused, the reply is generated once.
     monkeypatch.setattr(FakeRag, "analyze_gemini", original)
@@ -347,7 +347,7 @@ def test_concurrent_requests_get_unique_ordered_sequences(hc, mongo):
     assert results == [200] * 8
     seqs = sorted(m["sequence_number"] for m in mongo["messages"].find({"conversation_id": ObjectId(cid)}))
     assert seqs == list(range(1, 19))                      # no gaps, no duplicates
-    msgs = hc.get(f"/python/chat/conversations/{cid}/messages?limit=100", headers=hc.alice).json()["data"]["messages"]
+    msgs = hc.get(f"/python/chat/conversations/{cid}/messages?format=raw&limit=100", headers=hc.alice).json()["data"]["messages"]
     assert all(m["role"] == ("user" if m["sequence_number"] % 2 else "assistant") for m in msgs)  # pairs stay adjacent
     assert hc.get(f"/python/chat/conversations/{cid}", headers=hc.alice).json()["data"]["message_count"] == 18
 
@@ -356,13 +356,13 @@ def test_messages_pagination_and_order(hc):
     cid = chat(hc, hc.alice, request_id="m0").json()["conversation_id"]
     for i in range(1, 5):
         chat(hc, hc.alice, f"FIR question {i}", conversation_id=cid, request_id=f"m{i}")
-    page = hc.get(f"/python/chat/conversations/{cid}/messages?limit=4", headers=hc.alice).json()["data"]
+    page = hc.get(f"/python/chat/conversations/{cid}/messages?format=raw&limit=4", headers=hc.alice).json()["data"]
     assert [m["sequence_number"] for m in page["messages"]] == [7, 8, 9, 10] and page["has_more"]
-    older = hc.get(f"/python/chat/conversations/{cid}/messages?limit=4&cursor={page['next_cursor']}", headers=hc.alice).json()["data"]
+    older = hc.get(f"/python/chat/conversations/{cid}/messages?format=raw&limit=4&cursor={page['next_cursor']}", headers=hc.alice).json()["data"]
     assert [m["sequence_number"] for m in older["messages"]] == [3, 4, 5, 6]
-    last = hc.get(f"/python/chat/conversations/{cid}/messages?limit=4&cursor={older['next_cursor']}", headers=hc.alice).json()["data"]
+    last = hc.get(f"/python/chat/conversations/{cid}/messages?format=raw&limit=4&cursor={older['next_cursor']}", headers=hc.alice).json()["data"]
     assert [m["sequence_number"] for m in last["messages"]] == [1, 2] and not last["has_more"]
-    assert hc.get(f"/python/chat/conversations/{cid}/messages?limit=1000", headers=hc.alice).status_code == 422
+    assert hc.get(f"/python/chat/conversations/{cid}/messages?format=raw&limit=1000", headers=hc.alice).status_code == 422
 
 
 def test_deleted_conversation_messages_not_used_as_context(hc):

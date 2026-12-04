@@ -209,10 +209,15 @@ See `.env.example`: `MONGODB_URI`, `MONGODB_DB_NAME`, `JWT_SECRET` (+ optional `
 |---|---|---|
 | `GET` | `/python/chat/conversations?limit=&cursor=&q=` | newest first, cursor pagination, title search, deleted hidden |
 | `GET` | `/python/chat/conversations/{id}` | owner only |
-| `GET` | `/python/chat/conversations/{id}/messages?limit=&cursor=` | newest page, returned oldest→newest; pass `next_cursor` for older |
+| `GET` | `/python/chat/conversations/{id}/messages` | Flutter conversation detail and chronological turns |
+| `GET` | `/python/chat/conversations/{id}/messge` | alias for the Flutter conversation detail |
 | `PATCH` | `/python/chat/conversations/{id}` | `{"title": "..."}` (1-120 chars) |
 | `DELETE` | `/python/chat/conversations/{id}` | soft delete |
 | `POST` | `/python/chat/` | existing endpoint + optional `conversation_id`, `request_id` |
+
+The Flutter list returns `{success, status_code, data}`, with summaries in the `data` array and top-level `next_cursor` and `has_more` when another page is available. The Flutter detail returns the conversation, its authorized `case_data`, and chronological `turns` in the `data` object. Use `?format=raw` on the list or canonical messages endpoint for the original paginated format. The detail can replay paraphrases when a paraphrase event is stored.
+
+Set `CHAT_DIARY_API_BASE_URL` when the public Case Diary origin differs from the request origin. The service uses it to build authenticated PDF links.
 
 Errors keep the existing shape `{"code", "message", "request_id"}`: `401` (`authentication_required`, `invalid_token`, `token_expired`, `token_revoked`), `404 conversation_not_found` (missing, deleted, malformed id **and** other users' conversations - indistinguishable), `409` (`request_in_progress`, `request_id_reused`), `422`/`400` validation, `502 upstream_failure`, `503` (`history_unavailable`, `history_write_failed`, `auth_not_configured`).
 
@@ -252,7 +257,7 @@ Titles: `New Chat` → generated deterministically from the first message (quest
 1. Sign in with the account backend, keep its access token and send `Authorization: Bearer ...` on every call (refresh it on `401 token_expired`).
 2. Sidebar: `GET /python/chat/conversations` (append `?cursor=<next_cursor>` while `has_more`; `?q=` to search).
 3. New Chat clears the active ID locally. Send `conversation_id: null` with the first question. **Store the returned `conversation_id`** and send it with every following message.
-4. Open a chat: `GET /python/chat/conversations/{id}/messages`; scrolling up → `?cursor=<next_cursor>`.
+4. Open a chat with `GET /python/chat/conversations/{id}/messages` and render `data.turns`. Clients that page through raw messages can use `?format=raw&cursor=<next_cursor>`.
 5. Send: generate `request_id = crypto.randomUUID()` per message; reuse it only when retrying after a network/5xx error. Render `answer`/`sources`; show `status: failed` messages with a Retry button.
 6. Rename: `PATCH`; delete: `DELETE` (then remove it from the list). Treat `404` as "gone".
 7. Streaming: the API is not streamed today, so there are no stream events. If streaming is added later, create the assistant message as `processing` before streaming and finalise it once.
@@ -300,7 +305,7 @@ Manual check: start the API, open `/docs`, and use **Authorize** with an access 
 
 ## Client configuration
 
-Use the same HS256 access-signing secret and claims configuration as Case Diary. Set `DIARY_JWT_ACCESS_SECRET` (or `JWT_SECRET`), `MONGODB_URI`, and the shared `MONGODB_DB_NAME` (default `Igwa`). The API requires a valid ObjectId in `sub` and an integer `exp`. Configure `DIARY_JWT_TYPE_CLAIM` and `DIARY_JWT_ACCESS_TYPE`, or set `DIARY_JWT_ACCESS_KEY_ONLY=true` when the key is dedicated to access tokens. Copy `DIARY_JWT_ISSUER`, `DIARY_JWT_AUDIENCE`, and `DIARY_JWT_REQUIRED_CLAIMS` if used. MongoDB access needs reads on `users`, `cases`, `evidences`, and `ocr_documents`, and reads/writes plus index creation on `conversations` and `messages`.
+Use the same HS256 access-signing secret and claims configuration as Case Diary. Set `DIARY_JWT_ACCESS_SECRET` (or `JWT_SECRET`), `MONGODB_URI`, and the shared `MONGODB_DB_NAME` (default `Igwa`). The API requires a valid ObjectId in `sub` and an integer `exp`. Configure `DIARY_JWT_TYPE_CLAIM` and `DIARY_JWT_ACCESS_TYPE`, or set `DIARY_JWT_ACCESS_KEY_ONLY=true` when the key is dedicated to access tokens. Copy `DIARY_JWT_ISSUER`, `DIARY_JWT_AUDIENCE`, and `DIARY_JWT_REQUIRED_CLAIMS` if used. MongoDB access needs reads on `users`, `cases`, `case_diaries`, `evidences`, and `ocr_documents`, and reads/writes plus index creation on `conversations` and `messages`.
 
 Set `DIARY_ALLOWED_ORIGINS` to the exact browser frontend origins. If `CHATBOT_API_KEY` is configured, send `X-API-Key` on business requests in addition to the account credential. Serve the deployed API over HTTPS.
 

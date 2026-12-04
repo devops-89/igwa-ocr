@@ -152,9 +152,9 @@ def test_full_chat_history_flow_with_cookie(cc, mongo):  # noqa: F811
     assert "Section 302" in FakeRag.last["scenario"]
 
     read = {"Cookie": ck(cc.cookie_alice)}  # GET: no CSRF, no Origin needed
-    listing = cc.get("/python/chat/conversations", headers=read).json()["data"]["conversations"]
+    listing = cc.get("/python/chat/conversations", headers=read).json()["data"]
     assert [c["conversation_id"] for c in listing] == [cid]
-    msgs = cc.get(f"/python/chat/conversations/{cid}/messages", headers=read).json()["data"]["messages"]
+    msgs = cc.get(f"/python/chat/conversations/{cid}/messages?format=raw", headers=read).json()["data"]["messages"]
     assert [m["sequence_number"] for m in msgs] == [1, 2, 3, 4, 5, 6]
     assert cc.get(f"/python/chat/conversations/{cid}", headers=read).status_code == 200
 

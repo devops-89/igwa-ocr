@@ -360,7 +360,7 @@ def fetch_conversation_messages(endpoint: str, conversation_id: str) -> list[dic
     while True:
         response = requests.get(
             f"{endpoint}/api/conversations/{conversation_id}/messages",
-            params={"cursor": cursor} if cursor else {},
+            params={"format": "raw", **({"cursor": cursor} if cursor else {})},
             headers=get_api_headers(),
             timeout=5,
         )
@@ -522,7 +522,7 @@ with st.sidebar:
                 cursor_stack = st.session_state.get("conversation_pages", [None])
                 cursor = cursor_stack[-1]
                 response = requests.get(
-                    f"{api_url}/api/conversations", params={"cursor": cursor} if cursor else {},
+                    f"{api_url}/api/conversations", params={"format": "raw", **({"cursor": cursor} if cursor else {})},
                     headers=get_api_headers(), timeout=5,
                 )
                 response.raise_for_status()

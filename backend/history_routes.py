@@ -1,10 +1,14 @@
-"""``/python/chat/conversations`` routes. All require a verified bearer token; ownership is enforced in the service."""
+"""Authenticated conversation history routes."""
 
-from fastapi import APIRouter, Depends, Query
+import os
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Query, Request
 
 from backend import history_service as svc
 from backend.csrf import WRITE_OPENAPI
 from backend.auth import AUTH_RESPONSES, AuthenticatedRoute, AuthenticatedUser, require_user
+from backend.history_view import HistoryDetailEnvelope, HistoryListEnvelope
 from backend.history_schema import (
     ConversationEnvelope,
     ConversationListEnvelope,
@@ -19,14 +23,29 @@ router = APIRouter(
 )
 
 
-@router.get("", response_model=ConversationListEnvelope)
+def _diary_base_url(request: Request) -> str:
+    return os.getenv("CHAT_DIARY_API_BASE_URL") or str(request.base_url)
+
+
+@router.get("", response_model=HistoryListEnvelope | ConversationListEnvelope, response_model_exclude_unset=True)
 def list_conversations(
+    request: Request,
+    format: Literal["flutter", "raw"] = Query(default="flutter"),
     limit: int | None = Query(default=None, description="Page size (server default and maximum are configurable)."),
     cursor: str | None = Query(default=None, max_length=512, description="`next_cursor` from the previous page."),
     q: str | None = Query(default=None, max_length=100, description="Case-insensitive title search."),
     user: AuthenticatedUser = Depends(require_user),
 ):
-    return {"success": True, "data": svc.list_conversations(user, limit=limit, cursor=cursor, query=q)}
+    raw = format == "raw"
+    page = svc.list_conversations(
+        user, limit=limit, cursor=cursor, query=q, base_url=None if raw else _diary_base_url(request),
+    )
+    if raw:
+        return {"success": True, "data": page}
+    data = {"success": True, "status_code": 200, "data": page["conversations"]}
+    if page["has_more"]:
+        data.update(next_cursor=page["next_cursor"], has_more=True)
+    return data
 
 
 @router.get("/{conversation_id}", response_model=ConversationEnvelope)
@@ -34,14 +53,20 @@ def get_conversation(conversation_id: str, user: AuthenticatedUser = Depends(req
     return {"success": True, "data": svc.get_conversation(user, conversation_id)}
 
 
-@router.get("/{conversation_id}/messages", response_model=MessageListEnvelope)
+@router.get("/{conversation_id}/messge", response_model=HistoryDetailEnvelope, include_in_schema=False)
+@router.get("/{conversation_id}/messages", response_model=HistoryDetailEnvelope | MessageListEnvelope)
 def list_messages(
     conversation_id: str,
-    limit: int | None = Query(default=None, description="Number of messages per page."),
-    cursor: str | None = Query(default=None, max_length=512, description="`next_cursor` to load older messages."),
+    request: Request,
+    format: Literal["flutter", "raw"] = Query(default="flutter"),
+    limit: int | None = Query(default=None, description="Number of messages per page in raw format."),
+    cursor: str | None = Query(default=None, max_length=512, description="`next_cursor` to load older messages in raw format."),
     user: AuthenticatedUser = Depends(require_user),
 ):
-    return {"success": True, "data": svc.list_messages(user, conversation_id, limit=limit, cursor=cursor)}
+    if format == "raw" and request.url.path.endswith("/messages"):
+        return {"success": True, "data": svc.list_messages(user, conversation_id, limit=limit, cursor=cursor)}
+    return {"success": True, "status_code": 200,
+            "data": svc.conversation_turns(user, conversation_id, _diary_base_url(request))}
 
 
 @router.patch("/{conversation_id}", response_model=ConversationEnvelope, openapi_extra=WRITE_OPENAPI)

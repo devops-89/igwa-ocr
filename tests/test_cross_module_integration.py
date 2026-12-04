@@ -97,7 +97,7 @@ def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, 
             ("assistant", result_type, f"{operation_id} completed", refs, {}),
         ])
 
-    timeline_path = f"/python/chat/conversations/{output.conversation_id}/messages"
+    timeline_path = f"/python/chat/conversations/{output.conversation_id}/messages?format=raw"
     timeline = hc.get(timeline_path, headers=hc.alice).json()["data"]["messages"]
     assert [row["type"] for row in timeline] == [
         "file_upload", "ocr_result", "text", "text", "text", "diary_generated", "progress_request",

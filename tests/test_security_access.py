@@ -87,7 +87,7 @@ def test_ownerless_legacy_records_and_client_user_ids_cannot_grant_access(hc, mo
     assert chat(hc, hc.alice, user_id=str(hc.users["bob"])).status_code == 422
     assert hc.get("/python/chat/conversations", headers={
         **hc.alice, "X-User-ID": str(hc.users["bob"]),
-    }, params={"user_id": str(hc.users["bob"])}).json()["data"]["conversations"] == []
+    }, params={"user_id": str(hc.users["bob"])}).json()["data"] == []
 
     alice = chat(hc, hc.alice, request_id="shared-retry-id").json()["conversation_id"]
     bob = chat(hc, hc.bob, request_id="shared-retry-id").json()["conversation_id"]
@@ -123,7 +123,7 @@ def test_case_and_evidence_references_scope_chat_and_recheck_access(hc, mongo, m
     get_settings.cache_clear()
     mongo["evidences"].update_one({"_id": evidence}, {"$set": {"deletedAt": True}})
     assert hc.get(f"/python/chat/conversations/{conversation_id}/messages", headers=hc.alice).status_code == 404
-    assert hc.get("/python/chat/conversations", headers=hc.alice).json()["data"]["conversations"] == []
+    assert hc.get("/python/chat/conversations", headers=hc.alice).json()["data"] == []
 
     mongo["cases"].update_one({"_id": case}, {"$unset": {"createdById": ""}})
     assert chat(hc, hc.alice, session_id=session).status_code == 404

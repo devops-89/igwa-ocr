@@ -87,9 +87,9 @@ def test_null_activity_pagination_across_module_rows(hc, mongo):
     for _ in ids:
         response = hc.get(f"{BASE}/conversations", headers=hc.alice,
                           params={"limit": 1, **({"cursor": cursor} if cursor else {})})
-        data = response.json()["data"]
-        seen.append(data["conversations"][0]["conversation_id"])
-        cursor = data["next_cursor"]
+        data = response.json()
+        seen.append(data["data"][0]["conversation_id"])
+        cursor = data.get("next_cursor")
     assert seen == list(map(str, [ids[0], ids[2], ids[1]]))
     assert cursor is None
 

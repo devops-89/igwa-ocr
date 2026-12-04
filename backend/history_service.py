@@ -31,6 +31,7 @@ from backend.history_context import (
     update_summary,
 )
 from backend.history_schema import TimelineEvent
+from backend.history_view import HistoryView
 from backend.history_repo import (
     DuplicateKeyError,
     HistoryRepo,
@@ -93,7 +94,8 @@ def _conversation_public(repo: HistoryRepo, user: AuthenticatedUser, doc: dict) 
 
 
 def list_conversations(
-    user: AuthenticatedUser, *, limit: int | None, cursor: str | None, query: str | None
+    user: AuthenticatedUser, *, limit: int | None, cursor: str | None, query: str | None,
+    base_url: str | None = None,
 ) -> dict[str, Any]:
     size = _page_size(limit)
     with db_errors():
@@ -103,10 +105,20 @@ def list_conversations(
             case_ids=allowed_case_ids(user.user_id), visible=lambda doc: _references_visible(user, doc),
         )
         counts = repo.message_counts(user.user_id, [doc["_id"] for doc in docs]) if docs else {}
-        conversations = [
-            {**conversation_public(doc), "message_count": counts.get(doc["_id"], 0)}
-            for doc in docs
-        ]
+        if base_url is None:
+            conversations = [
+                {**conversation_public(doc), "message_count": counts.get(doc["_id"], 0)}
+                for doc in docs
+            ]
+        else:
+            view = HistoryView(repo, user.user_id, base_url)
+            conversations = []
+            for doc in docs:
+                case = view.case(doc.get("case_id"))
+                if doc.get("case_id") and case is None:
+                    continue
+                diary = view.diary(str(case["_id"])) if case else None
+                conversations.append(view.summary(doc, counts.get(doc["_id"], 0), case, diary))
     return {
         "conversations": conversations,
         "next_cursor": next_cursor,
@@ -137,6 +149,13 @@ def get_conversation(user: AuthenticatedUser, conversation_id: str) -> dict[str,
     with db_errors():
         repo = _repo()
         return _conversation_public(repo, user, _owned_conversation(repo, user, conversation_id))
+
+
+def conversation_turns(user: AuthenticatedUser, conversation_id: str, base_url: str) -> dict[str, Any]:
+    with db_errors():
+        repo = _repo()
+        doc = _owned_conversation(repo, user, conversation_id)
+        return HistoryView(repo, user.user_id, base_url).detail(doc)
 
 
 def list_messages(

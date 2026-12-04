@@ -1,0 +1,251 @@
+"""Read models for the Flutter conversation history."""
+
+from datetime import timezone
+from functools import lru_cache
+from typing import Any, Literal
+
+from bson import ObjectId
+from pydantic import BaseModel
+
+from backend.history_repo import conversation_public
+from backend.resource_access import _case_filter
+from backend.service import APIError
+
+
+class ConversationSummary(BaseModel):
+    conversation_id: str
+    chat_type: Literal["case_diary", "query"]
+    title: str
+    case_id: str | None
+    fir_number: str | None
+    latest_diary_url: str | None
+    message_count: int
+    created_at: str
+    updated_at: str
+
+
+class Turn(BaseModel):
+    id: str
+    action: Literal["ocr", "create_case_diary", "chat", "paraphrase", "case_progress", "upload_evidence"]
+    request: dict[str, Any]
+    response: dict[str, Any]
+    created_at: str
+
+
+class ConversationDetail(ConversationSummary):
+    id: str
+    diary_id: str | None
+    case_data: dict[str, Any] | None
+    turns: list[Turn]
+
+
+class HistoryListEnvelope(BaseModel):
+    success: bool = True
+    status_code: int = 200
+    data: list[ConversationSummary]
+    next_cursor: str | None = None
+    has_more: bool = False
+
+
+class HistoryDetailEnvelope(BaseModel):
+    success: bool = True
+    status_code: int = 200
+    data: ConversationDetail
+
+
+def _iso(value):
+    return (value.replace(tzinfo=value.tzinfo or timezone.utc).astimezone(timezone.utc)
+            .isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+
+
+def _localized(value):
+    if isinstance(value, dict):
+        return value.get("hi") or value.get("org") or value.get("en")
+    return value
+
+
+def _case_data(case, url):
+    fields = (
+        "status", "title", "firNumber", "firDate", "firDocument", "policeStation", "district",
+        "firRegisteredBy", "accusedPersons", "legalSections", "incidentDate", "incidentLocation",
+        "casePreview",
+    )
+    data = {field: _localized(case.get(field)) for field in fields}
+    data["firDate"] = data["firDate"] or _localized(case.get("fIRDate"))
+    data["legalSections"] = data["legalSections"] or _localized(case.get("legalSection"))
+    for field in ("accusedPersons", "legalSections"):
+        value = data[field]
+        data[field] = [text for item in (value if isinstance(value, list) else [value])
+                       if isinstance(text := _localized(item), str)]
+    for field in ("firDate", "incidentDate"):
+        value = data[field]
+        if hasattr(value, "isoformat"):
+            data[field] = value.isoformat()[:10]
+    return {"id": str(case["_id"]), **data, "casePdfUrl": url}
+
+
+class HistoryView:
+    def __init__(self, repo, owner, base_url):
+        self.repo = repo
+        self.owner = owner
+        self.base_url = base_url.rstrip("/")
+        self.case = lru_cache(maxsize=None)(self._case)
+        self.diary = lru_cache(maxsize=None)(self._diary)
+
+    def _case(self, case_id):
+        if not ObjectId.is_valid(case_id):
+            return None
+        return self.repo.database.cases.find_one(
+            {"_id": ObjectId(case_id), **_case_filter(self.owner)}, {"rawFirMetadata": 0},
+        )
+
+    def _diary(self, case_id, diary_id=None):
+        if not case_id or (diary_id is not None and not ObjectId.is_valid(diary_id)):
+            return None
+        scope = {"caseId": case_id, "deletedAt": None}
+        if diary_id is not None:
+            scope["_id"] = ObjectId(diary_id)
+        return self.repo.database.case_diaries.find_one(
+            scope, {"contentRevision": 1, "pdfRevision": 1, "diaryNo": 1, "diaryDate": 1},
+            sort=[("diaryNo", -1), ("_id", -1)],
+        )
+
+    def diary_url(self, diary):
+        if not diary:
+            return None
+        revision = diary.get("contentRevision", diary.get("pdfRevision"))
+        url = f"{self.base_url}/python/api/download-pdf/{diary['_id']}"
+        return f"{url}?v={revision}" if isinstance(revision, int) else url
+
+    def summary(self, doc, count, case, diary):
+        public = conversation_public(doc)
+        case_id = str(case["_id"]) if case else None
+        fir = _localized(case.get("firNumber")) if case else None
+        return {
+            "conversation_id": public["conversation_id"],
+            "chat_type": "case_diary" if case_id or doc.get("chat_type") == "case_diary" else "query",
+            "title": public["title"], "case_id": case_id,
+            "fir_number": str(fir) if fir is not None else None,
+            "latest_diary_url": self.diary_url(diary),
+            "message_count": count,
+            "created_at": _iso(public["created_at"]), "updated_at": _iso(public["updated_at"]),
+        }
+
+    def detail(self, doc):
+        case = self.case(doc.get("case_id"))
+        if doc.get("case_id") and case is None:
+            raise APIError(404, "conversation_not_found", "Conversation not found.")
+        case_id = str(case["_id"]) if case else None
+        diary = self.diary(case_id)
+        scope = {"conversation_id": doc["_id"], "user_id": self.owner, "status": "completed"}
+        turns = []
+        pending = {}
+        for message in self.repo.messages.find(scope).sort("sequence_number", 1):
+            source = message.get("source") or "chatbot"
+            sequence = message["sequence_number"]
+            request_id = message.get("request_id")
+            if message["role"] == "user":
+                pending[(source, request_id or sequence)] = message
+            elif message["role"] == "assistant":
+                previous = pending.pop((source, request_id or sequence - 1), None)
+                turn = self._turn(doc, case_id, message, previous)
+                if turn:
+                    turns.append(turn)
+        summary = self.summary(doc, self.repo.message_count(self.owner, doc["_id"]), case, diary)
+        return {
+            **summary, "id": summary["conversation_id"], "diary_id": str(diary["_id"]) if diary else None,
+            "case_data": _case_data(case, summary["latest_diary_url"]) if case else None, "turns": turns,
+        }
+
+    def _evidence(self, case_id, diary_id, summaries):
+        fields = (
+            "caseId", "firNumber", "evidenceNo", "evidenceId", "evidenceCategory", "description",
+            "originalFilename", "fileSize", "mimeType", "diaryId", "paragraphNo",
+        )
+        ids = [item["evidence_id"] for item in summaries if item.get("evidence_id")]
+        if not ids:
+            return []
+        records = self.repo.database.evidences.find(
+            {"caseId": case_id, "diaryId": diary_id, "deletedAt": None, "evidenceId": {"$in": ids}},
+            {field: 1 for field in (*fields, "localPath")},
+        )
+        items = {}
+        for record in records:
+            oid = str(record["_id"])
+            name = record.get("originalFilename")
+            url = None
+            if record.get("localPath"):
+                url = f"{self.base_url}/python/api/evidence/{oid}/file"
+            items[record["evidenceId"]] = {
+                **{field: record[field] for field in fields if field in record},
+                "_id": oid, "storedFilename": name, "url": url,
+            }
+        return [items[evidence_id] for evidence_id in ids if evidence_id in items]
+
+    def _turn(self, doc, case_id, message, previous):
+        cid = str(doc["_id"])
+        kind = message.get("type", "text")
+        refs = message.get("references") or {}
+        payload = message.get("data") or {}
+        previous = previous or {}
+        submitted = previous.get("data") or {}
+        request = {"conversation_id": cid}
+        response = {"success": True, "conversation_id": cid}
+        if kind == "text" and message.get("source", "chatbot") in (None, "chatbot"):
+            action = "chat"
+            request["query"] = previous.get("content", "")
+            request["source"] = submitted.get("source")
+            response.update(answer=message.get("content", ""), sources=(message.get("metadata") or {}).get("sources") or [])
+        elif kind == "ocr_result":
+            action = "ocr"
+            document_id, job_id = refs.get("ocr_document_id"), refs.get("job_id")
+            if not isinstance(document_id, str) or not isinstance(job_id, str):
+                return None
+            ocr = self.repo.database.ocr_documents.find_one(
+                {"document_id": document_id, "job_id": job_id, "user_id": self.owner,
+                 "conversation_id": cid, "status": "completed", "deleted_at": None},
+                {"_id": 0, "document_id": 1, "job_id": 1, "status": 1, "filename": 1,
+                 "isFir": 1, "ocr_data": 1, "metadata": 1, "metadata_status": 1, "message": 1},
+            )
+            if ocr is None:
+                return None
+            response.update(ocr)
+            response.setdefault("message", message.get("content", ""))
+            request.update(query=submitted.get("query", ""), files=submitted.get("files") or
+                           ([ocr["filename"]] if ocr.get("filename") else []))
+        elif kind in ("paraphrase", "paraphrase_result"):
+            action = "paraphrase"
+            request["text"] = submitted.get("text", previous.get("content", ""))
+            if isinstance(submitted.get("is_edited"), bool):
+                request["is_edited"] = submitted["is_edited"]
+            response["data"] = {"paraphrased_text": payload.get("paraphrased_text", message.get("content", ""))}
+        elif kind in ("diary_generated", "progress_added", "evidence_added"):
+            if not case_id or refs.get("case_id") != case_id or not refs.get("diary_id"):
+                return None
+            diary = self.diary(case_id, refs["diary_id"])
+            if diary is None:
+                return None
+            response.update(payload, case_id=case_id, diary_id=str(diary["_id"]),
+                            message=message.get("content", ""), pdf_download_url=self.diary_url(diary))
+            if kind == "diary_generated":
+                action = "create_case_diary"
+                response["case_diary"] = {"diary_number": payload.get("diary_number"), "entries": []}
+            elif kind == "progress_added":
+                action = "case_progress"
+                request["progress"] = previous.get("content", "")
+                response["entry_id"] = refs.get("entry_id")
+            else:
+                action = "upload_evidence"
+                files = submitted.get("files") or []
+                request.update(description=submitted.get("description"),
+                               files=[file["filename"] for file in files if file.get("filename")],
+                               evidence_category=[file["category"] for file in files if file.get("category")])
+                response.update(
+                    diary_no=diary.get("diaryNo"), diary_date=diary.get("diaryDate"),
+                    uploaded_at=_iso(message["created_at"]),
+                    evidence=self._evidence(case_id, str(diary["_id"]), payload.get("evidence") or []),
+                )
+        else:
+            return None
+        return {"id": str(message["_id"]), "action": action, "request": request, "response": response,
+                "created_at": _iso(message["created_at"])}

@@ -53,7 +53,7 @@ def test_invalid_or_nonexistent_id_never_creates(hc, mongo, path, value):
 def test_create_route_removed_and_auth_still_precedes_writes(hc, mongo):
     path = f"{BASE}/conversations"
     assert hc.post(path, headers=hc.alice, json={}).status_code == 405
-    assert hc.get(path, headers=hc.alice).json()["data"]["conversations"] == []
+    assert hc.get(path, headers=hc.alice).json()["data"] == []
     paths = hc.get("/openapi.json").json()["paths"]
     assert set(paths[path]) == {"get"}
     for chat_path in CHAT_PATHS:
@@ -146,7 +146,7 @@ def test_extended_timeline_and_historical_rows_are_readable_after_app_restart(hc
         key: "" for key in ("type", "source", "data", "references", "request_fingerprint")
     }})
     with TestClient(create_app()) as restarted:
-        response = restarted.get(f"{BASE}/conversations/{cid}/messages", headers=hc.alice)
+        response = restarted.get(f"{BASE}/conversations/{cid}/messages?format=raw", headers=hc.alice)
         entries = response.json()["data"]["messages"]
         assert [entry["sequence_number"] for entry in entries] == [1, 2, 3, 4]
         assert entries[0]["created_at"] == entries[1]["created_at"]
@@ -195,7 +195,7 @@ def test_reclaimed_worker_cannot_overwrite_or_fail_the_current_reply(hc, mongo, 
         assert first.result(timeout=5).status_code == 409
 
     cid = winner.json()["conversation_id"]
-    messages = hc.get(f"{BASE}/conversations/{cid}/messages", headers=hc.alice).json()["data"]["messages"]
+    messages = hc.get(f"{BASE}/conversations/{cid}/messages?format=raw", headers=hc.alice).json()["data"]["messages"]
     assert len(messages) == 2 and messages[1]["content"] == winner.json()["answer"]
     assert mongo["conversations"].count_documents({}) == 1
     assert mongo["conversations"].find_one({"_id": ObjectId(cid)})["message_count"] == 2
