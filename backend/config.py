@@ -5,9 +5,11 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
+ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
+
 try:
     from dotenv import load_dotenv
-    load_dotenv()  # so CHATBOT_* values in .env are visible before the app is created
+    load_dotenv(ENV_FILE, override=False, encoding="utf-8-sig")
 except ImportError:
     pass
 

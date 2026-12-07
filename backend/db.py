@@ -7,12 +7,13 @@ and run in FastAPI's threadpool) and closed on application shutdown.
 
 import logging
 import threading
+from time import monotonic
 from contextlib import contextmanager
 from typing import Iterator
 
-from pymongo import ASCENDING, DESCENDING, MongoClient
+from pymongo import ASCENDING, DESCENDING, MongoClient, timeout
 from pymongo.database import Database
-from pymongo.errors import PyMongoError
+from pymongo.errors import ConfigurationError, PyMongoError
 
 from backend.config import get_settings
 from backend.service import APIError
@@ -70,13 +71,24 @@ def close_client() -> None:
                 _client = None
 
 
+def failure_reason(exc: Exception) -> str:
+    if isinstance(exc, ConfigurationError):
+        detail = str(exc).lower()
+        if "dns" in detail or "query name does not exist" in detail or "resolve" in detail:
+            return "mongodb_dns_timeout" if "timed out" in detail or "timeout" in detail else "mongodb_dns_error"
+        return "mongodb_configuration_error"
+    if isinstance(exc, PyMongoError) and exc.timeout:
+        return "mongodb_timeout"
+    return type(exc).__name__
+
+
 @contextmanager
 def db_errors(code: str = "history_unavailable") -> Iterator[None]:
     """Translate driver failures into a safe 503 (no connection details or content leak)."""
     try:
         yield
     except PyMongoError as exc:
-        logger.error("MongoDB operation failed (%s): %s", code, type(exc).__name__)
+        logger.error("MongoDB operation failed (%s): %s", code, failure_reason(exc))
         raise APIError(503, code, "Chat history storage is temporarily unavailable.") from exc
 
 
@@ -120,8 +132,11 @@ def startup() -> None:
     if not settings.chat_history_enabled or not (settings.mongodb_uri or _db_override is not None):
         logger.info("Persistent chat history is disabled or MongoDB is not configured.")
         return
+    started = monotonic()
     try:
-        ensure_indexes()
-        logger.info("Chat history indexes verified.")
-    except Exception as exc:  # noqa: BLE001 - startup must not crash the API
-        logger.error("Could not verify chat history indexes: %s", type(exc).__name__)
+        with timeout(settings.mongodb_timeout_ms / 1000):
+            ensure_indexes()
+        logger.info("Chat history indexes verified (elapsed_ms=%d).", (monotonic() - started) * 1000)
+    except Exception as exc:  # Startup must keep HTTP diagnostics available.
+        logger.error("Could not verify chat history indexes: %s (driver=%s elapsed_ms=%d)",
+                     failure_reason(exc), type(exc).__name__, (monotonic() - started) * 1000)

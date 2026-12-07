@@ -1,0 +1,106 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IGWA Voice Test</title>
+  <link rel="stylesheet" href="/voice-test/assets/dashboard.css">
+  <script src="/voice-test/assets/dashboard.js" defer></script>
+</head>
+<body>
+<main>
+  <header class="masthead">
+    <div><p class="brand">IGWA</p><h1>Voice testing dashboard</h1></div>
+    <div id="health" class="health" aria-label="Service health"></div>
+    <button id="check-health">Check services</button>
+  </header>
+  <div class="grid">
+    <section>
+      <div class="panel-heading"><h2>Session</h2><output id="connection" role="status">Disconnected</output></div>
+      <label for="token">JWT access token</label>
+      <div class="row"><input id="token" type="password" autocomplete="off" spellcheck="false"><button id="show-token" aria-pressed="false">Show</button></div>
+      <label for="conversation">Conversation ID (optional)</label>
+      <input id="conversation" maxlength="24" autocomplete="off" spellcheck="false">
+      <label for="language">Language</label>
+      <select id="language"><option value="auto">Auto</option><option value="en">English</option><option value="hi">Hindi</option><option value="hinglish">Hinglish</option></select>
+      <label class="check"><input id="writes" type="checkbox"> Allow reviewed Diary writes for this connection</label>
+      <div class="row"><button id="connect" class="primary">Connect</button><button id="disconnect" disabled>Disconnect</button><button id="new">New conversation</button></div>
+      <p>Active conversation <output id="active-id">None</output></p>
+      <p id="session-error" class="error" role="alert"></p>
+      <h3>Audio</h3>
+      <div class="row"><button id="mic-start" disabled>Start microphone</button><button id="mic-stop" disabled>Stop microphone</button><button id="mic-mute" disabled aria-pressed="false">Mute microphone</button><button id="speaker" disabled aria-pressed="false">Mute speaker</button></div>
+      <div class="row audio-state"><label for="level">Audio level</label><meter id="level" min="0" max="1" value="0"></meter><output id="voice-state" role="status"></output></div>
+      <p id="audio-error" class="error" role="alert"></p>
+      <p class="hint">Speak over the assistant to interrupt playback. Start audio from this tab and wear headphones to reduce echo.</p>
+    </section>
+
+    <section>
+      <div class="panel-heading"><h2>Live transcript</h2></div>
+      <ol id="transcript" class="scroll transcript" aria-label="Live transcript"></ol>
+      <details open>
+        <summary>Sample voice commands</summary>
+        <div class="commands">
+          <p>“Get my total cases.”</p><p>“Read the uploaded FIR.”</p>
+          <p>“What is the complainant’s name?”</p><p>“Who are the accused persons?”</p>
+          <p>“Generate a case diary from this FIR.”</p><p>“Add this case progress: [approved test note].”</p>
+          <p>“Get the latest diary.”</p><p>“Lock the latest diary.”</p>
+        </div>
+      </details>
+      <p class="hint">The voice socket accepts spoken commands. FIR commands become available after verified OCR.</p>
+    </section>
+
+    <section>
+      <div class="panel-heading"><h2>PDF upload and OCR</h2></div>
+      <label for="file">PDF document</label><input id="file" type="file" accept=".pdf,application/pdf">
+      <p id="file-info" class="hint">Choose a PDF up to 20 MiB.</p>
+      <label class="check"><input id="auto-upload" type="checkbox"> Automatically upload the selected PDF</label>
+      <div class="row"><button id="upload" class="primary" disabled>Upload PDF</button><button id="cancel-upload" disabled>Cancel upload</button><progress id="upload-progress" hidden aria-label="OCR processing"></progress></div>
+      <p id="ocr-status" role="status">Waiting for an FIR</p>
+      <dl><dt>Document ID</dt><dd id="document-id">—</dd><dt>Pages</dt><dd id="page-count">—</dd><dt>Characters</dt><dd id="char-count">—</dd></dl>
+      <dl><dt>OCR</dt><dd id="ocr-extraction">—</dd><dt>Metadata</dt><dd id="ocr-structured">—</dd>
+        <dt>Classification</dt><dd id="ocr-classification">—</dd><dt>Document Q&amp;A</dt><dd id="ocr-qna">—</dd>
+        <dt>FIR-based Diary</dt><dd id="ocr-diary">—</dd></dl>
+      <details><summary>Extracted text</summary><pre id="ocr-text" class="scroll"></pre></details>
+      <details><summary>Structured metadata</summary><pre id="ocr-metadata" class="scroll"></pre></details>
+      <div id="application-entry" hidden>
+        <label for="application-text">Original complaint/application text</label>
+        <textarea id="application-text" rows="6" maxlength="12000"></textarea>
+        <label class="check"><input id="application-verified" type="checkbox"> I verified that this is the verbatim original application.</label>
+        <button id="save-application" disabled>Use verified application</button>
+        <p class="hint">Copy only the original application from the FIR or the original complaint. Then ask to generate the diary again.</p>
+        <p id="application-status" role="status"></p>
+      </div>
+    </section>
+
+    <section>
+      <div class="panel-heading"><h2>Case Diary</h2></div>
+      <p id="write-status">Connect to check the server and session write permissions.</p>
+      <p id="case-status" role="status"></p><ul id="cases"></ul>
+      <dl><dt>Case ID</dt><dd id="case-id">—</dd><dt>Diary ID</dt><dd id="diary-id">—</dd>
+        <dt>Diary status</dt><dd id="diary-status">—</dd><dt>PDF status</dt><dd id="pdf-status">—</dd></dl>
+      <a id="pdf" hidden target="_blank" rel="noopener noreferrer">Open PDF</a><p id="pdf-address" class="hint wrap"></p>
+      <p id="diary-result" role="status"></p>
+    </section>
+
+    <section>
+      <div class="panel-heading"><h2>Conversation history</h2><button id="history-refresh">Load conversations</button></div>
+      <label for="history-select">Saved conversations</label><select id="history-select"><option value="">Choose a conversation</option></select>
+      <div class="row"><button id="history-next" disabled>More conversations</button><button id="history-connect" disabled>Reconnect to selection</button><button id="messages-next" disabled>Older messages</button></div>
+      <p id="history-status" role="status"></p><ol id="history-messages" class="scroll transcript" aria-label="Saved messages"></ol>
+    </section>
+
+    <section>
+      <div class="panel-heading"><h2>Event console</h2></div>
+      <div class="row"><input id="filter" type="search" placeholder="Filter by event, tool or ID" aria-label="Filter events"><button id="clear">Clear</button><button id="export">Export sanitized JSON</button></div>
+      <p class="hint">Includes event metadata. Transcripts, FIR content, credentials, URLs and audio are excluded.</p>
+      <pre id="console" class="scroll console" tabindex="0" aria-label="Sanitized event log"></pre>
+    </section>
+  </div>
+</main>
+<dialog id="confirmation" aria-labelledby="confirmation-title">
+  <h2 id="confirmation-title">Review Diary action</h2>
+  <p id="operation"></p><pre id="preview" class="scroll"></pre><p id="approval-status" role="status"></p>
+  <div class="row"><button id="reject">Reject</button><button id="approve" class="primary" disabled>Approve</button></div>
+</dialog>
+</body>
+</html>

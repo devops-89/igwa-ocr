@@ -10,8 +10,14 @@ def test_health(client):
 
 def test_python_api_prefix_and_default_documentation(client):
     expected = {
+        "/python/chat": {"post"},
         "/python/chat/": {"post"},
-        "/python/chat/": {"post"},
+        "/python/chat/sessions": {"get"},
+        "/python/chat/sessions/{session_id}": {"get"},
+        "/python/chat/voice/health": {"get"},
+        "/python/chat/voice/config/status": {"get"},
+        "/python/chat/voice/demo": {"get"},
+        "/python/api/csrf-token": {"get"},
         "/python/chat/conversations": {"get"},
         "/python/chat/conversations/{conversation_id}": {"get", "patch", "delete"},
         "/python/chat/conversations/{conversation_id}/messages": {"get"},
@@ -20,7 +26,7 @@ def test_python_api_prefix_and_default_documentation(client):
     }
     paths = client.get("/openapi.json").json()["paths"]
     assert {path: set(operations) for path, operations in paths.items()} == expected
-    registered = [(route.path, method) for route in client.app.routes for method in route.methods]
+    registered = [(route.path, method) for route in client.app.routes for method in getattr(route, "methods", ())]
     assert len(registered) == len(set(registered))
 
     redirect = client.get("/python/", follow_redirects=False)
@@ -32,6 +38,8 @@ def test_python_api_prefix_and_default_documentation(client):
     assert client.get("/docs/oauth2-redirect").status_code == 200
 
     for path, methods in expected.items():
+        if path in ("/python/chat/csrf-token", "/python/api/csrf-token"):
+            continue  # Both CSRF issuance paths are supported.
         old_path = "/python/api" + path.removeprefix("/python/chat")
         old_path = old_path.replace("{conversation_id}", "example").replace("{session_id}", "example")
         for method in methods:
@@ -40,7 +48,8 @@ def test_python_api_prefix_and_default_documentation(client):
         for path in ("/docs", "/openapi.json", "/redoc", "/docs/oauth2-redirect"):
             assert client.get(f"{prefix}{path}").status_code == 404
     assert client.get("/python/chat/").status_code == 405  # POST-only chat route
-    assert not any(p.startswith("/python/chat/api") or p.startswith("/python/api") for p in paths)
+    assert {p for p in paths if p.startswith("/python/api")} == {"/python/api/csrf-token"}
+    assert not any(p.startswith("/python/chat/api") for p in paths)
     assert client.get("/health").status_code == 404
     assert client.post("/api/v1", json={"query": "FIR theft"}).status_code == 404
 

@@ -329,3 +329,351 @@ curl.exe -b "accessToken=$env:IGWA_ACCESS_TOKEN; csrf-token=$env:IGWA_CSRF_TOKEN
 ```
 
 Use local environment variables for the real access token, CSRF cookie value and one configured frontend origin. Save one of the Postman request bodies to `chat-request.json` for the cookie example. The examples assume the cookie value is unescaped. In Postman, use Authorization ? Bearer Token, or use the cookie jar for the API host with `accessToken` and `csrf-token` plus the matching CSRF header on writes. Swagger's Authorize button supports Bearer tokens. Browser cookie testing in Swagger uses cookies already set for the API host. For the standalone Streamlit app, provide your account access token in the sidebar.
+
+## Gemini Live voice chat
+
+Voice uses the existing FastAPI process and the shared MongoDB history. It uses
+native Gemini Live audio with the standalone project's `gemini-4-live` and
+`Kore` defaults. The voice endpoint uses its own Live connection per authenticated
+session. It uses the existing text and history APIs when switching back to text.
+
+From the chatbot directory, install into the existing virtual environment and
+start the API:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn api:app --host 127.0.0.1 --port 8020 --reload
+```
+
+Set `ENABLE_VOICE_CHAT=true` and keep `CHAT_HISTORY_ENABLED=true` in your
+local environment. Use the same MongoDB, JWT, and account cookie settings as
+text chat. Voice uses the first configured key from `GEMINI_API_KEY` and
+`GEMINI_API_KEYS`. It defaults to 16 kHz capture, 24 kHz playback, 20 ms
+frames, five sessions per process, a five-minute idle timeout, and a 15-minute
+session lifetime. See `.env.example` for the voice settings. Transcriptions,
+function calling, and Gemini session resumption are independently configurable.
+The Live SDK is pinned to the version used by the standalone voice project.
+That SDK requires Pydantic 2.12.5 or newer within the 2.x series.
+
+| Method | Path | Access |
+| --- | --- | --- |
+| GET | `/python/chat/voice/health` | Public feature status |
+| GET | `/python/chat/voice/config/status` | Existing IGWA account |
+| GET | `/python/chat/voice/demo` | Existing IGWA account, or explicit development demo mode |
+| WS | `/python/chat/voice/live` | Existing IGWA account plus the browser handshake checks below |
+
+### Browser testing
+
+1. Add the demo page's exact origin to the existing effective origin allowlist
+   (`DIARY_ALLOWED_ORIGINS`, `CORS_ALLOWED_ORIGINS`, or
+   `CHATBOT_CORS_ORIGINS`, in that order). For local testing use
+   `http://127.0.0.1:8020`. Use HTTPS/WSS in production.
+2. Sign in through the existing IGWA account flow. Serve or reverse-proxy the
+   demo on an origin and path that receive the account's access and CSRF cookies.
+   The demo reads the configured, JavaScript-accessible CSRF cookie and uses the
+   existing HttpOnly access cookie through the browser. Ensure the access and
+   CSRF cookies are also scoped to the WebSocket path.
+3. In Chrome or Edge visit `http://127.0.0.1:8020/python/chat/voice/demo`. Leave
+   the conversation ID blank to start fresh or paste an owned conversation ID.
+   Select **Start Conversation**, allow the microphone, and speak in English,
+   Hindi, or Hinglish. Speak over a reply to check interruption.
+4. Wait for the **Saved** status and select **End Conversation**. Use the
+   displayed ID in the existing conversation details or send it to the normal
+   text chatbot. The raw history endpoint
+   `GET /python/chat/conversations/{conversation_id}/messages?format=raw`
+   shows the source and includes cancelled assistant transcripts.
+5. Open `http://127.0.0.1:8020/docs` for HTTP API documentation.
+
+`VOICE_DEVELOPMENT_DEMO=true` makes the page available before sign-in. The
+WebSocket still requires authentication and CSRF. The simulated FIR workflow is
+available only with both `VOICE_DEVELOPMENT_DEMO=true` and
+`ENABLE_MOCK_TOOLS=true`. Use these settings on a development instance.
+
+### WebSocket protocol
+
+Native clients send an existing `Authorization: Bearer <access-token>` header.
+Browser clients send cookies, an allowlisted `Origin`, and the decoded CSRF
+cookie value as `csrf_token` in the first JSON frame. Native clients that
+include CSRF cookies must also prove possession using the existing CSRF
+header or the first frame. The same JWT signature, expiration, `sub`, account
+status, and token version checks apply. Authentication and the initial
+conversation checks complete before a Gemini connection opens.
+
+```json
+{"type":"session.start","conversation_id":null,"language":"auto","request_id":"optional-client-retry-id"}
+```
+
+Wait for `session.started`. It includes `session_id`, `conversation_id`,
+`input_rate`, `output_rate`, and `chunk_ms`. Send mono signed PCM16
+little-endian data in binary frames of `input_rate * chunk_ms * 2 / 1000`
+bytes. Playback frames contain mono PCM16 little-endian at `output_rate`.
+`assistant.interrupted` and `assistant.reset` discard queued audio from the
+prior playback generation. `transcript.user` and `transcript.assistant`
+carry progressive text, and `history.saved` confirms a database write with its
+shared sequence number. Send `{"type":"session.end"}` to end. Reconnect with the
+returned conversation ID. If the connection fails before receiving it, repeat
+the same optional `request_id` with an omitted or null conversation ID.
+
+The first turn allocates its user and assistant sequence slots atomically.
+Finalized transcripts share the same collections, title generator, counters,
+and timestamps as text chat. Interrupted assistant text is recorded as
+cancelled when available. Partial captions and audio are kept in process
+memory during streaming. Voice restores a bounded context once per fresh
+Gemini connection and uses the provider's resumption handle when available.
+Provider events carry no stable transcript ID across independent sessions.
+Provider replay is handled within a resumed bridge and the client creates a
+new audio stream on a fresh WebSocket. Unfinalized speech may be lost during
+a disconnect.
+
+### Data tools
+
+The current-time tool is available by default with function calling. Enable
+`VOICE_ENABLE_REAL_READ_TOOLS` only after obtaining organizational and Gemini
+data-handling approvals. Linked conversations can restore prior chat turns.
+The assistant fetches case fields and OCR excerpts when requested. With the flag
+off, stored context from case-linked and OCR conversations is withheld from Live.
+
+Approved reads use the current identity, owned repository records and fixed
+authenticated endpoints under `IGWA_DIARY_BASE_URL`, `IGWA_OCR_BASE_URL` and
+`IGWA_CHATBOT_BASE_URL`.
+The OCR metadata endpoint is used for structured fields. The result endpoint is
+used for targeted excerpts, with access limited to the active conversation or an
+owned case's recorded FIR link. Diary investigation entries are retrieved
+separately from diary metadata. Workflow mutations are disabled by default.
+Enable `VOICE_ENABLE_WORKFLOW_WRITES` only for an approved deployment and client.
+A locked diary follows the existing Diary service routing for subsequent progress.
+Each generated diary, progress entry, and diary lock requires its own explicit
+client confirmation. The existing Diary service owns those history entries.
+
+Audio and JSON controls have separate token buckets per session. Audio is billed
+by PCM bytes after exact frame-size validation. Tool calls have a per-session
+budget that counts individual calls in a Gemini batch. Connection attempts are
+limited before authentication by peer and by worker. See the `VOICE_AUDIO_*`,
+`VOICE_CONTROL_*`, `VOICE_TOOL_*` and `VOICE_CONNECT_*` settings in `.env.example`.
+For a multi-worker deployment the connection quotas apply to each worker.
+
+### Diagnose voice startup
+
+Start the chatbot from this checkout so it uses the project `.env`. Shell or
+service-manager environment variables take precedence. A voice upgrade rejected
+with HTTP 401 is an authentication failure, HTTP 403 indicates a disabled voice
+feature or untrusted Origin, HTTP 429 indicates connection throttling, and HTTP
+503 indicates unavailable authentication or chat history. The error code and
+request ID identify the failing stage without logging credentials.
+
+The server bounds opening authentication with `VOICE_AUTH_TIMEOUT`, the first
+control message with `VOICE_START_MESSAGE_TIMEOUT`, and initialization after
+`session.start` with `VOICE_INITIALIZATION_TIMEOUT`. The CLI exposes separate
+`--open-timeout` and `--session-timeout` options.
+
+If startup logs `mongodb_dns_timeout` with a `mongodb+srv` URI, check SRV and TXT
+resolution from the machine running the chatbot. An HTTP health response can
+still succeed while MongoDB-backed authentication and history are unavailable.
+
+### Flutter workflow over the existing WebSocket
+
+Use the [frontend integration guide](docs/voice-frontend-integration.md) for the production app handoff, request examples, and release checks.
+
+Send the current conversation ID with `session.start` when resuming.
+`session.started` includes `workflow_enabled` and `workflow_writes`.
+Use the existing Bearer or cookie/CSRF flow. New commands remain on the
+authenticated socket, and PCM and transcription frames keep their existing shapes.
+
+| Direction | Event | Contract |
+| --- | --- | --- |
+| Server ? client | `upload_required` | `upload_kind`, `method`, `path`, `conversation_id`, `file_field`. Evidence also includes `case_id` and `category_field`. Resolve paths against the appropriate configured service origin. |
+| Client ? OCR | HTTP multipart POST | Send `file` and the current `conversation_id` to `/python/ocr/upload` using the user's authentication. |
+| Client ? server | `fir.upload.request` | Optionally request the FIR upload event directly on an authenticated voice socket. |
+| Client ? server | `upload_completed` | Send only `type` and the returned `document_id`. The server retrieves and validates the saved OCR result. |
+| Client ? server | `upload_failed` | `reason` is `unsupported_file`, `upload_error`, or `cancelled`. |
+| Server ? client | `upload_completed`, `ocr_processing`, `ocr_completed` | Carry `document_id`, `ocr_status`, `metadata_status`, `page_count`, and `text_char_count`. `ocr_completed` also carries `status` and `ready`. |
+| Server ? client | `tool_started`, `tool_completed` | Carry `tool`. Completion includes `ok` and optional `code`. A prepared write has code `CONFIRMATION_REQUIRED`. |
+| Server ? client | `case_selection_required` | Display the verified `cases` and ask the user which case to select. |
+| Server ? client | `confirmation_required` | Render the exact `operation` and `preview`. The `confirmation_id` is socket-local, one-use, and expires after `expires_in_seconds`. |
+| Client ? server | `workflow.confirm` or `workflow.cancel` | Send the `confirmation_id` only after the user acts on the preview. |
+| Server ? client | `workflow.result`, `diary_generated`, `progress_added`, `diary_locked` | Carry the outcome, relevant IDs and available current PDF URLs. A replay may include `duplicate`. Show `pdf_status` separately from the write outcome. |
+| Server ? client | `error` | `code`, `message`, `retryable`. |
+
+For evidence, upload directly to the emitted Diary path with `files`, one
+`evidence_category` per file, and the same `conversation_id`. Keep the response
+from the existing evidence API. The voice socket accepts OCR completion IDs only.
+
+The Diary progress endpoint has no upstream idempotency key. The voice service
+persists a majority-acknowledged submission claim before dispatch. If the
+downstream outcome is ambiguous, it returns `WRITE_OUTCOME_UNKNOWN` and will
+not send the same operation again. Reconcile the result through Diary and
+conversation history. Claims live in `voice_workflow_requests` and voice context
+lives on the owned conversation document. Apply the deployment's case-data
+retention policy to that collection. The Diary FIR payload has one narrative field
+(`application`). The voice service uses the original text from
+`metadata.application.text` for a verified FIR. If the OCR service could not
+extract that passage, enter and verify the original application in the dashboard
+and request diary generation again. The review shows the exact application
+and payload before approval. No PDF bytes go through the WebSocket or Gemini Live.
+
+### Run the orchestration locally or on Ubuntu
+
+The three existing services must use compatible authentication and the same
+IGWA MongoDB database. Configure their existing secrets and datastore settings
+before launching. Set `ENABLE_VOICE_CHAT=true`, `CHAT_HISTORY_ENABLED=true`, and
+`VOICE_ENABLE_REAL_READ_TOOLS=true` in the chatbot environment. Enable
+`VOICE_ENABLE_WORKFLOW_WRITES=true` only for approved workflow testing. Keep
+`ENABLE_MOCK_TOOLS=false`. Service URLs and timeout defaults are in
+`.env.example`.
+
+On Windows, from each respective checkout and its configured virtual environment,
+run these in separate PowerShell terminals:
+
+```powershell
+# Igwa_ocr
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8030
+# igwa_diary
+.\.venv\Scripts\python.exe -m uvicorn igwa_diary.api:app --host 127.0.0.1 --port 8010
+# igwa-chatbot
+.\.venv\Scripts\python.exe -m uvicorn api:app --host 127.0.0.1 --port 8020 --ws-max-size 65536
+```
+
+From the chatbot checkout, run the terminal client with an approved test PDF:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install "websockets>=15" sounddevice httpx
+.\.venv\Scripts\python.exe test_voice_live.py --fir-pdf "C:\path\to\approved-fir.pdf" --auto-upload --debug
+```
+
+Use `--fir-pdf` without `--auto-upload` to exercise Gemini's native
+`request_fir_upload` tool. Gemini receives a pending result on its original
+function call ID immediately. The conversation stays available while the user
+selects a file and OCR runs. Gemini receives a separate application event on
+success, cancellation, failure or timeout. Debug mode prints workflow
+diagnostics and omits conversation transcript text. Use `ocr_completed` with
+`ready: true` to identify the verified document.
+
+On Ubuntu, run the equivalent commands from each respective checkout under the
+deployment's service supervisor. Keep the services on loopback when colocated,
+and use the existing HTTPS reverse proxy with WebSocket upgrade support for
+remote application clients.
+
+```bash
+# Each checkout, if its environment is not already provisioned
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+# Igwa_ocr
+.venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8030
+# igwa_diary
+.venv/bin/python -m uvicorn igwa_diary.api:app --host 127.0.0.1 --port 8010
+# igwa-chatbot
+.venv/bin/python -m uvicorn api:app --host 127.0.0.1 --port 8020 --ws-max-size 65536
+```
+
+### Automated tests
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q --basetemp .pytest_cache/voice-suite
+```
+
+The voice suite mocks Gemini Live, MongoDB, and upstream service calls. The
+AudioWorklet harness runs under Node.js. A live microphone and a real Gemini
+account are needed to verify end-to-end speech manually.
+
+### Browser testing dashboard
+
+Open **http://127.0.0.1:8020/voice-test** in Chrome or Edge. The dashboard
+runs inside FastAPI with browser JavaScript and AudioWorklets. It requires an
+IGWA access token from an active test account, access to the shared IGWA
+MongoDB database, and the chatbot's existing Gemini Live configuration.
+
+Use three PowerShell terminals, with each terminal in its service checkout
+and its existing virtual environment provisioned. From the chatbot checkout,
+the sibling directories are `..\Igwa_ocr` and `..\igwa_diary`.
+
+```powershell
+# OCR, from the Igwa_ocr checkout
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8030
+```
+
+```powershell
+# Case Diary, from the igwa_diary checkout
+.\.venv\Scripts\python.exe -m uvicorn igwa_diary.api:app --host 127.0.0.1 --port 8010
+```
+
+```powershell
+# Chatbot, from the igwa-chatbot checkout
+$env:VOICE_DEVELOPMENT_DASHBOARD = 'true'
+$env:ENABLE_VOICE_CHAT = 'true'
+$env:CHAT_HISTORY_ENABLED = 'true'
+$env:ENABLE_FUNCTION_CALLING = 'true'
+$env:VOICE_ENABLE_REAL_READ_TOOLS = 'true'
+$env:ENABLE_MOCK_TOOLS = 'false'
+$env:VOICE_ENABLE_WORKFLOW_WRITES = 'false'
+$env:DIARY_ALLOWED_ORIGINS = 'http://127.0.0.1:8020'
+$env:IGWA_OCR_BASE_URL = 'http://127.0.0.1:8030'
+$env:IGWA_DIARY_BASE_URL = 'http://127.0.0.1:8010'
+.\.venv\Scripts\python.exe -m uvicorn api:app --host 127.0.0.1 --port 8020 --no-proxy-headers --ws-max-size 65536
+```
+
+For approved Diary write tests, set `VOICE_ENABLE_WORKFLOW_WRITES=true`
+before starting the chatbot. If port 8020 is already in use, use port 18020
+in the chatbot launch command, the exact trusted origin and the browser URL.
+Leave the OCR and Diary ports as configured above. The first configured
+trusted-origin setting takes precedence. The terminal commands set
+`DIARY_ALLOWED_ORIGINS` for this chatbot process.
+
+Keep `VOICE_DEVELOPMENT_DASHBOARD` disabled in production. The dashboard and
+its helper routes require loopback, and the WebSocket requires the page's
+exact origin. Run the dashboard directly on loopback with proxy headers
+disabled. It sends the access token in the bridge's opening message and uses
+Bearer authentication for HTTP. The existing voice handler authorizes the
+session and owns its lifecycle. The history proxy uses the chatbot's existing
+server-side API key if configured.
+
+1. **Health and authentication.** Check Chatbot, OCR and Diary for HTTP 200.
+   Try an invalid JWT and review the rejection. Paste the test account's JWT,
+   choose a language and select **Connect**. A blank conversation ID creates
+   a conversation. **New conversation** closes the current connection and
+   connects with an empty ID. Health checks verify HTTP reachability.
+2. **Voice and interruption.** Select **Start microphone** and grant browser
+   microphone access. Say “Get my total cases.” Watch the meter and live
+   transcript and listen to the reply. Speak over the assistant to test
+   interruption and queue flushing. Mute and unmute the microphone, toggle
+   the speaker, stop and restart the microphone, and disconnect. The
+   WebSocket voice protocol has no browser text-command event.
+3. **FIR and OCR.** Choose an approved FIR PDF up to 20 MiB and select
+   **Upload PDF**. To exercise Gemini's upload request, leave automatic upload
+   off and ask the assistant to request an FIR upload. When the request
+   appears, select the file and **Upload PDF**, or choose **Cancel upload**.
+   You can continue speaking while the upload is pending. With automatic upload enabled,
+   selecting a PDF or connecting with one already selected starts the upload.
+   Wait for `ocr_completed` with `READY` in the console. This means the PDF
+   is readable for questions. Check the separate classification and Diary
+   eligibility indicators. A readable non-FIR or unclear PDF stays available
+   for questions. Diary creation requires the original verified FIR and the
+   mandatory fields. Check the document ID, counts, extracted text and
+   metadata, then say “Read the uploaded document,”
+   “What is the complainant's name?” and “Who are the accused persons?”
+   Upload a second PDF in the same conversation and repeat after verification.
+4. **Case selection and Diary reads.** Ask for the latest diary. If multiple
+   cases require disambiguation, use the displayed case candidates and say
+   “Select case” with its identifier, then ask for the latest diary again.
+   Check the selected case and diary identifiers and use **Open PDF** when an
+   authorized URL is returned.
+5. **Diary writes.** With server writes enabled, check **Allow reviewed Diary
+   writes for this connection** before connecting. The dashboard reports the
+   server configuration and session permission separately. After FIR verification, say
+   “Generate a case diary from this FIR.” Review the proposal and select
+   **Reject** to test cancellation. Ask again and approve on an approved test
+   record. Say “Add this case progress” followed by the approved test note
+   and review its proposal. Read the latest diary before testing “Lock the
+   latest diary” on a test record intended for locking. Review each proposal
+   independently and check the outcome, identifiers, PDF status and URL.
+6. **History and diagnostics.** Disconnect so the server can flush
+   transcripts. Select **Load conversations**, choose the conversation and
+   inspect its messages. Use **Older messages** and **More conversations**
+   when pagination is available. Select **Reconnect to selection** to resume.
+   Filter console events by tool, event or ID. Export sanitized JSON and use
+   **Clear** to reset the console.
+
+Run the complete chatbot test suite from its checkout:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q --basetemp .pytest_cache/dashboard-full-suite
+```

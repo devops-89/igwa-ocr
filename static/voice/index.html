@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IGWA Voice Assistant</title>
+  <link rel="stylesheet" href="/python/chat/voice/assets/style.css">
+  <script src="/python/chat/voice/assets/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div><span class="brand">IGWA</span><h1>IGWA Voice Assistant</h1></div>
+      <div class="connection"><span id="dot"></span><span id="connection">Disconnected</span><time id="duration">00:00</time></div>
+    </header>
+    <div class="layout">
+      <section class="voice" aria-label="Voice controls">
+        <div id="orb" class="orb" data-state="disconnected" aria-hidden="true"></div>
+        <h2 id="state" role="status">Disconnected</h2>
+        <label for="conversation">Conversation ID (optional)</label>
+        <input id="conversation" type="text" maxlength="24" autocomplete="off" spellcheck="false">
+        <div class="actions">
+          <button id="start" class="primary">Start Conversation</button>
+          <button id="reconnect" hidden>Reconnect</button>
+          <button id="mic" hidden aria-pressed="false">Mute microphone</button>
+          <button id="speaker" hidden aria-pressed="false">Mute speaker</button>
+          <button id="end" class="end" hidden>End Conversation</button>
+        </div>
+        <p id="notice" role="status" hidden></p>
+        <p id="error" role="alert" hidden></p>
+        <p id="history" role="status" hidden></p>
+      </section>
+      <section class="transcript" aria-labelledby="transcript-title">
+        <div class="panel-header"><h2 id="transcript-title">Transcript</h2><button id="clear">Clear transcript</button></div>
+        <p id="empty">Your conversation will appear here.</p>
+        <ol id="messages" aria-label="Conversation"></ol>
+        <div class="workflow" id="workflow" hidden>
+          <button id="upload" disabled>Simulate FIR Upload</button>
+          <p id="workflowState">No demo FIR</p>
+          <div id="confirmation" hidden>
+            <p id="proposal"></p>
+            <button id="approve" class="primary">Confirm demo operation</button>
+            <button id="cancel">Cancel</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

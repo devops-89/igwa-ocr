@@ -11,6 +11,7 @@ from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Re
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
 
 from backend import csrf, db, history_service
 from backend.auth import AUTH_RESPONSES, AuthenticatedRoute, AuthenticatedUser, require_user
@@ -83,6 +84,16 @@ def _dispatch_chat(payload: ChatRequest, request: Request, user: AuthenticatedUs
     response_model=ChatResponse,
     response_model_exclude_none=True,
 )
+@chat_router.post(
+    "/chat/",
+    description=(
+        "Create with a null or omitted conversation_id, or continue an owned chatbot, OCR or Case Diary "
+        "conversation. MongoDB chat returns conversation_id and automatically loads authorized OCR context."
+    ),
+    openapi_extra=csrf.WRITE_OPENAPI,
+    response_model=ChatResponse,
+    response_model_exclude_none=True,
+)
 def chat_v1(
     request: Request,
     user: AuthenticatedUser = Depends(require_user),
@@ -113,24 +124,6 @@ def chat_v1(
     return _dispatch_chat(payload, request, user)
 
 
-@chat_router.post(
-    "/chat",
-    description=(
-        "Create with a null or omitted conversation_id, or continue an owned chatbot, OCR or Case Diary "
-        "conversation. MongoDB chat returns conversation_id and automatically loads authorized OCR context."
-    ),
-    openapi_extra=csrf.WRITE_OPENAPI,
-    response_model=ChatResponse,
-    response_model_exclude_none=True,
-)
-def chat_legacy(
-    payload: ChatRequest,
-    request: Request,
-    user: AuthenticatedUser = Depends(require_user),
-):
-    return _dispatch_chat(payload, request, user)
-
-
 @session_router.get("", response_model=SessionListResponse)
 def get_sessions(user: AuthenticatedUser = Depends(require_user)):
     return list_sessions(user.user_id)
@@ -147,11 +140,11 @@ async def lifespan(_: FastAPI):
         from backend.service import get_rag_provider
 
         get_rag_provider()
-    db.startup()
+    await run_in_threadpool(db.startup)
     try:
         yield
     finally:
-        db.close_client()
+        await run_in_threadpool(db.close_client)
 
 
 def create_app() -> FastAPI:
@@ -263,8 +256,10 @@ def create_app() -> FastAPI:
     def root(request: Request):
         return RedirectResponse(url=request.url_for("swagger_ui_html"))
 
-    @router.get("/api/csrf-token", tags=["auth"], include_in_schema=True,
-                     dependencies=[Depends(require_api_key)], responses=AUTH_RESPONSES)
+    @router.get("/chat/csrf-token", tags=["auth"],
+                dependencies=[Depends(require_api_key)], responses=AUTH_RESPONSES)
+    @router.get("/api/csrf-token", tags=["auth"],
+                dependencies=[Depends(require_api_key)], responses=AUTH_RESPONSES)
     def csrf_token(user: AuthenticatedUser = Depends(require_user)):
         """Issue a short-lived CSRF token (``CSRF_MODE=signed_token``) for cookie-authenticated writes.
 
@@ -284,7 +279,13 @@ def create_app() -> FastAPI:
     router.include_router(chat_router)
     router.include_router(session_router)
     router.include_router(conversation_router, dependencies=[Depends(require_api_key)])
+    from backend.voice.routes import router as voice_router
+
+    router.include_router(voice_router)
     application.include_router(router)
+    from backend.voice.dashboard import router as voice_dashboard_router
+
+    application.include_router(voice_dashboard_router)
     return application
 
 

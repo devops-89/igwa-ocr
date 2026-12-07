@@ -251,7 +251,7 @@ class HistoryView:
         submitted = previous.get("data") or {}
         request = {"conversation_id": cid}
         response = {"success": True, "conversation_id": cid}
-        if kind == "text" and message.get("source", "chatbot") in (None, "chatbot"):
+        if kind == "text" and message.get("source", "chatbot") in (None, "chatbot", "voice"):
             action = "chat"
             request["query"] = previous.get("content", "")
             request["source"] = submitted.get("source")

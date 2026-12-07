@@ -59,7 +59,7 @@ MessageType = Literal[
     "text", "file_upload", "ocr_result", "case_created", "diary_request", "diary_generated",
     "progress_request", "progress_added", "evidence_upload", "evidence_added", "diary_locked", "paraphrase", "error",
 ]
-MessageSource = Literal["chatbot", "ocr", "case_diary", "paraphrase", "system"]
+MessageSource = Literal["chatbot", "voice", "ocr", "case_diary", "paraphrase", "system"]
 MessageRole = Literal["user", "assistant"]
 MessageStatus = Literal["pending", "processing", "completed", "failed", "cancelled"]
 

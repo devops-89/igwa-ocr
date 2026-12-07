@@ -20,7 +20,9 @@ from bson import ObjectId
 from fastapi import Depends, Request, Response
 from fastapi.routing import APIRoute
 from fastapi.security import APIKeyCookie, HTTPBearer
+from starlette.requests import HTTPConnection
 from starlette.concurrency import run_in_threadpool
+from pymongo import timeout
 from pymongo.errors import PyMongoError
 
 from backend import csrf, db
@@ -81,12 +83,13 @@ def _check_account(claims: dict) -> AuthenticatedUser:
         raise _unauthorized("invalid_token", "The access token is invalid.")
 
     try:
-        account = db.get_db()["users"].find_one(  # read-only lookup in the existing collection
-            {"_id": ObjectId(raw_id)},
-            {"status": 1, "deletedAt": 1, "tokenVersion": 1, "role": 1},
-        )
+        with timeout(settings.mongodb_timeout_ms / 1000):
+            account = db.get_db()["users"].find_one(
+                {"_id": ObjectId(raw_id)},
+                {"status": 1, "deletedAt": 1, "tokenVersion": 1, "role": 1},
+            )
     except PyMongoError as exc:
-        logger.error("User lookup failed: %s", type(exc).__name__)
+        logger.error("User lookup failed: %s", db.failure_reason(exc))
         raise APIError(503, "auth_unavailable", "Authentication is temporarily unavailable.") from exc
 
     if account is None or account.get("deletedAt") is not None or account.get("status") != ACTIVE_STATUS:
@@ -109,7 +112,7 @@ AUTH_RESPONSES = {
 }
 
 
-def _extract_token(request: Request) -> tuple[str, str]:
+def extract_token(request: HTTPConnection) -> tuple[str, str]:
     settings = get_settings()
     cookies = csrf.cookie_values(request, settings.auth_cookie_name)
     headers = request.headers.getlist("authorization")
@@ -129,9 +132,13 @@ _bearer_doc = HTTPBearer(auto_error=False)
 _cookie_doc = APIKeyCookie(name=get_settings().auth_cookie_name, auto_error=False)
 
 
+def verify_access_token(token: str) -> AuthenticatedUser:
+    return _check_account(_decode(token))
+
+
 def _authenticate(request: Request) -> AuthenticatedUser:
-    token, source = _extract_token(request)
-    user = _check_account(_decode(token))
+    token, source = extract_token(request)
+    user = verify_access_token(token)
     csrf.enforce(request, cookie_auth=source == "cookie", user_id=user.user_id)
     return AuthenticatedUser(user_id=user.user_id, role=user.role, source=source)
 
