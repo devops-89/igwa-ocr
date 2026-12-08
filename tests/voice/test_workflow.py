@@ -9,6 +9,7 @@ import pytest
 from backend.auth import AuthenticatedUser
 from backend.service import APIError
 from backend.voice import real_tools, routes, transcript_service, workflow
+from backend.voice.diary_result import exact_diary, normalize_diary, url_hash, without_pdf_urls
 from backend.voice.session_manager import VoiceSession
 from backend.voice.settings import Settings, get_settings
 from backend.voice.tool_executor import ToolExecutor
@@ -16,6 +17,154 @@ from tests.test_chat_history import auth, hc, make_token, mongo, users
 from tests.voice.test_voice_routes import FakeLive, LIVE, receive_until, voice
 
 APPLICATION = "  सेवा में,\n\n  मैंने मूल आवेदन प्रस्तुत किया।  \n"
+DIARY_PDF = "https://Fixture.public.blob.vercel-storage.com/case_diaries/Diary%2fVersion-A.pdf"
+CASE_PDF = "https://Fixture.public.blob.vercel-storage.com/case_diaries/Complete%2fV2.pdf"
+
+
+@pytest.mark.parametrize(("operation", "variant"), [
+    ("generate_case_diary", "create"), ("generate_case_diary", "reuse"),
+    ("add_case_progress", "opened"), ("add_case_progress", "next"),
+    ("lock_diary", "lock"), ("add_case_progress", "missing"), ("generate_case_diary", "failed"),
+])
+def test_write_pdf_matches_exact_affected_rest_row(flow, monkeypatch, operation, variant):
+    user, cid, case, foreign_case, _, _, _, _, _, build = flow
+    orchestration, _ = build()
+    affected, other = str(ObjectId()), str(ObjectId())
+    lookup_calls, write_calls = [], []
+    path = {"generate_case_diary": "/python/api/process-fir-payload",
+            "add_case_progress": f"/python/api/case/{case}/progress",
+            "lock_diary": f"/python/api/diary/{affected}/lock"}[operation]
+    row = {"case_id": case, "diary_id": affected, "status": "LOCKED" if variant == "lock" else "OPEN",
+           "is_locked": variant == "lock", "pdf_status": "current",
+           ("download_url" if variant in ("reuse", "next") else "pdf_url"): DIARY_PDF}
+    neighbor = {"case_id": case, "diary_id": other, "status": "OPEN", "pdf_status": "current",
+                "pdf_url": "https://example.invalid/neighbor.pdf"}
+    case_url = None if variant == "failed" else CASE_PDF
+    listing = {"case_id": case, "diaries": [row, neighbor], "case_pdf_url": case_url,
+               "case_pdf_status": "current" if case_url else "outdated"}
+    if variant == "missing":
+        listing["diaries"] = [{**row, "case_id": foreign_case}, neighbor]
+    if variant == "failed":
+        row.update(pdf_status="outdated")
+
+    async def diary_read(endpoint):
+        lookup_calls.append(endpoint)
+        return listing
+
+    async def post(method, base, route, bearer, **kwargs):
+        assert method == "POST" and route == path and bearer == orchestration.access.token
+        write_calls.append(route)
+        result = {
+            "success": True, "conversation_id": cid, "case_id": case, "diary_id": affected,
+            "entry_id": str(ObjectId()), "db_saved": True, "diary_reused": variant == "reuse",
+            "pdf_status": "failed" if variant == "failed" else "current",
+            "case_pdf_url": "https://example.invalid/older-case.pdf" if case_url else None,
+            "case_pdf_status": "current" if case_url else "failed",
+            ("download_url" if variant == "next" else "pdf_download_url"): case_url,
+        }
+        if variant in ("create", "opened", "lock"):
+            result["diary_pdf_url"] = DIARY_PDF
+        if operation == "lock_diary":
+            result.update(status="LOCKED", is_locked=True)
+        return result
+
+    monkeypatch.setattr(orchestration.access, "diary_read", diary_read)
+    monkeypatch.setattr(workflow.api_client, "request", post)
+    body = {"conversation_id": cid, "progress": "Test note"}
+    action = {"name": operation, "body": body, "path": path, "case_id": case, "id": "approved-test"}
+    result = asyncio.run(orchestration.submit(user, action))
+    expected = None if variant in ("missing", "failed") else DIARY_PDF
+    assert result["ok"] and result["diary_id"] == affected and result["diary_pdf_url"] == expected
+    assert result["pdf_url_hash"] == url_hash(expected)
+    assert result["case_pdf_url"] == result["pdf_download_url"] == case_url
+    assert lookup_calls == [f"/case/{case}/diaries"] and write_calls == [path]
+    stored = transcript_service.open_conversation(user, cid)["voice_workflow"]
+    assert (stored["case_id"], stored["diary_id"], stored["latest_diary_url"]) == (case, affected, expected)
+    assert stored["diary_pdf_url"] == expected and stored["case_pdf_url"] == case_url
+    assert stored["diary_status"] == ("LOCKED" if variant == "lock" else None if variant == "missing" else "OPEN")
+    assert stored["pdf_status"] == ("outdated" if variant == "failed" else "current" if expected else None)
+    assert stored["case_pdf_status"] == ("failed" if variant == "failed" else "current")
+
+
+def test_latest_diary_read_returns_nested_exact_url_and_hides_urls_from_gemini(flow, monkeypatch):
+    user, cid, case, _, _, _, _, _, _, build = flow
+    orchestration, tool = build()
+    latest = str(ObjectId())
+
+    async def read(_):
+        return {"case_id": case, "case_pdf_url": CASE_PDF, "case_pdf_status": "current", "diaries": [
+            {"case_id": case, "diary_id": str(ObjectId()), "pdf_url": CASE_PDF},
+            {"case_id": case, "diary_id": latest, "download_url": DIARY_PDF, "pdf_status": "current", "status": "OPEN"},
+        ]}
+
+    monkeypatch.setattr(orchestration.access, "diary_read", read)
+    result = asyncio.run(tool.execute("latest", "get_latest_diary", {"case_id": case}))
+    assert result["diary"]["diary_id"] == latest and result["diary"]["pdf_url"] == DIARY_PDF
+    assert result["diary"]["case_pdf_url"] == CASE_PDF
+    assert "case_pdf_url" not in without_pdf_urls(result)["diary"]
+    assert "pdf_url" not in without_pdf_urls(result)["diary"]
+    assert transcript_service.open_conversation(user, cid)["voice_workflow"]["latest_diary_url"] == DIARY_PDF
+    assert exact_diary({"case_id": "wrong", "diaries": [{"diary_id": latest}]}, case, latest) is None
+    assert normalize_diary({"pdf_url": "http://insecure.invalid/blob"}, case, latest)["diary_pdf_url"] is None
+    listing = asyncio.run(orchestration.access.execute("get_case_diaries", {
+        "case_id": case, "offset": 0, "limit": 2, "include_pdf_url": True,
+    }))
+    assert listing["case_pdf_url"] == CASE_PDF and listing["count"] == 2
+    assert listing["diaries"][0]["diary_pdf_url"] == DIARY_PDF
+    assert listing["diaries"][1]["diary_id"] != latest
+
+
+def test_individual_pdf_survives_missing_or_failed_case_pdf():
+    case, diary_id = str(ObjectId()), str(ObjectId())
+    source = {"case_id": case, "diary_pdf_url": DIARY_PDF, "pdf_status": "failed",
+              "case_pdf_url": None, "case_pdf_status": "failed"}
+    result = normalize_diary(source, case, diary_id, write=True)
+    assert result["diary_pdf_url"] == DIARY_PDF and result["pdf_status"] == "current"
+    assert result["case_pdf_url"] is None and result["case_pdf_status"] == "failed"
+    legacy = normalize_diary({"download_url": CASE_PDF, "diary_pdf_url": DIARY_PDF}, case, diary_id, write=True)
+    assert legacy["download_url"] == CASE_PDF and legacy["case_pdf_url"] is None
+
+
+def test_locked_diary_progress_approval_uses_case_progress_and_new_pdf(flow, monkeypatch):
+    user, cid, case, _, _, _, _, _, events, build = flow
+    orchestration, tool = build()
+    old = {"case_id": case, "diary_id": str(ObjectId()), "status": "LOCKED", "is_locked": True,
+           "pdf_url": "https://example.invalid/locked.pdf", "pdf_status": "current"}
+    new = {"case_id": case, "diary_id": str(ObjectId()), "status": "OPEN", "is_locked": False,
+           "pdf_url": DIARY_PDF, "pdf_status": "current"}
+    rows, posted = [], []
+
+    async def read(path):
+        assert path == f"/case/{case}/diaries"
+        return {"case_id": case, "diaries": rows, "case_pdf_url": CASE_PDF if posted else None}
+
+    async def post(method, base, path, token, *, body, timeout):
+        assert method == "POST" and path == f"/python/api/case/{case}/progress"
+        assert body == {"conversation_id": cid, "progress": "Exact user note"}
+        posted.append(body)
+        rows.append(new)
+        return {"success": True, "case_id": case, "diary_id": new["diary_id"], "conversation_id": cid,
+                "entry_id": str(ObjectId()), "pdf_download_url": CASE_PDF, "pdf_status": "current"}
+
+    monkeypatch.setattr(orchestration.access, "diary_read", read)
+    monkeypatch.setattr(workflow.api_client, "request", post)
+
+    async def run():
+        args = {"case_id": case, "progress": "Exact user note"}
+        assert (await tool.execute("empty", "add_case_progress", args))["code"] == "DIARY_REQUIRED"
+        rows.append(old)
+        original = old.copy()
+        assert (await tool.execute("review", "add_case_progress", args))["code"] == "CONFIRMATION_REQUIRED"
+        review = events[-1][1]
+        assert review["preview"]["progress_target"] == "next_diary" and not posted
+        _, result = await orchestration.confirm(review["confirmation_id"], True)
+        assert result["ok"] and result["diary_id"] == new["diary_id"] and result["diary_pdf_url"] == DIARY_PDF
+        assert result["case_pdf_url"] == CASE_PDF
+        assert rows[0] == original and len(posted) == 1
+        saved = transcript_service.open_conversation(user, cid)["voice_workflow"]
+        assert saved["diary_id"] == new["diary_id"] and saved["latest_diary_url"] == DIARY_PDF
+
+    asyncio.run(run())
 
 
 @pytest.fixture
@@ -332,6 +481,8 @@ def test_workflow_case_selection_requires_disambiguation(flow, mongo, monkeypatc
     orchestration, tool = build()
 
     async def list_cases(base, path, token, params=None):
+        if path == f"/python/api/case/{second}/diaries":
+            return {"case_id": second, "case_pdf_url": None, "diaries": []}
         assert path == "/python/api/cases"
         return {"data": [{"id": case}, {"id": second}], "meta": {"total": 2}}
 
@@ -340,7 +491,9 @@ def test_workflow_case_selection_requires_disambiguation(flow, mongo, monkeypatc
     async def run():
         assert (await tool.execute("ambiguous", "select_case", {}))["code"] == "CASE_AMBIGUOUS"
         assert events[-1][0] == "case_selection_required"
-        assert (await tool.execute("selected", "select_case", {"case_id": second}))["case_id"] == second
+        selected = await tool.execute("selected", "select_case", {"case_id": second})
+        assert selected["case_id"] == second
+        assert selected["case_pdf_url"] is None and selected["diary_pdf_url"] is None
         assert orchestration.session.case_id == second
 
     asyncio.run(run())

@@ -227,12 +227,13 @@ def test_real_tools_revalidate_and_scope_data(voice, mongo, monkeypatch):
     cid = str(transcript_service.open_conversation(user, None)["_id"])
     owned = str(mongo.cases.insert_one({"createdById": user.user_id, "status": "OPEN"}).inserted_id)
     other = str(mongo.cases.insert_one({"createdById": str(client.users["bob"]), "status": "CLOSED"}).inserted_id)
+    latest_id = str(ObjectId())
     calls = []
 
     async def read(base_url, path, token, params=None):
         calls.append((path, params))
-        return {"success": True, "diaries": [{"diary_id": "old"}, {
-            "diary_id": "latest", "status": "OPEN", "download_url": "must-not-cross-provider",
+        return {"success": True, "case_id": owned, "diaries": [{"diary_id": str(ObjectId())}, {
+            "diary_id": latest_id, "status": "OPEN", "download_url": "must-not-cross-provider",
         }]}
 
     monkeypatch.setattr(real_tools.api_client, "read", read)
@@ -245,7 +246,7 @@ def test_real_tools_revalidate_and_scope_data(voice, mongo, monkeypatch):
         assert (await executor.execute("2", "get_latest_diary", {"case_id": other}))["code"] == "RESOURCE_NOT_FOUND"
         assert not calls
         diary = await executor.execute("3", "get_latest_diary", {"case_id": owned})
-        assert diary["diary"] == {"diary_id": "latest", "status": "OPEN"}
+        assert diary["diary"] == {"diary_id": latest_id, "status": "OPEN"}
         assert calls == [(f"/python/api/case/{owned}/diaries", None)]
         assert (await executor.execute("4", "get_conversation_history", {"conversation_id": other}))["code"] == "RESOURCE_NOT_FOUND"
         assert (await executor.execute("5", "lock_diary", {"case_id": owned}))["code"] == "WRITE_DISABLED"

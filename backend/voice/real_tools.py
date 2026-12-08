@@ -3,7 +3,6 @@
 from datetime import datetime, timezone
 import re
 from typing import Literal
-from urllib.parse import urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -17,6 +16,7 @@ from backend.resource_access import _case_filter, authorize_references
 from backend.service import APIError
 from backend import history_service
 from backend.voice import api_client, transcript_service
+from backend.voice.diary_result import DIARY_FIELDS, case_pdf, diary_records, normalize_diary
 from backend.voice.function_tools import Arguments, Case, Document, Identifier, Pagination, Progress, failure
 from backend.voice.ocr_result import metadata_fields, ocr_text
 
@@ -33,7 +33,6 @@ OCR_FIELDS = (
     "district", "incident_date", "incident_date_time", "incident_location", "complainant_name",
     "accused_names", "legal_sections", "application_summary", "document_narrative",
 )
-DIARY_FIELDS = ("diary_id", "diary_no", "diary_number", "diary_date", "status", "entry_count", "is_locked")
 CaseField = Literal[
     "status", "title", "fir_number", "case_number", "fir_date", "police_station", "district",
     "incident_date", "incident_location", "accused_persons", "legal_sections", "summary",
@@ -475,7 +474,7 @@ class RealReads:
                 for row in evidence[start:start + limit]
             ], "has_more": start + limit < len(evidence)}
         result = await self.diary_read(f"/case/{case_id}/diaries")
-        diaries = list(reversed(rows(result, "diaries")))
+        diaries = list(reversed(diary_records(result, case_id)))
         if name == "get_latest_diary":
             if not diaries:
                 return failure("DIARY_NOT_FOUND")
@@ -484,12 +483,11 @@ class RealReads:
             start, limit = args["offset"], args["limit"]
             items = []
             for row in diaries[start:start + limit]:
-                item = select_fields(row, *DIARY_FIELDS, "pdf_status")
-                if args["include_pdf_url"] and isinstance(row.get("pdf_url"), str):
-                    url = urlsplit(row["pdf_url"])
-                    if url.scheme == "https" and url.hostname and not (url.username or url.password or url.query or url.fragment):
-                        item["pdf_url"] = row["pdf_url"]
+                item = normalize_diary(row, case_id, row["diary_id"], listing=result)
+                if not args["include_pdf_url"]:
+                    item = select_fields(item, *DIARY_FIELDS, "pdf_status")
                 items.append(item)
             return {"ok": True, "case_id": case_id, "count": len(diaries), "diaries": items,
-                    "has_more": start + limit < len(diaries)}
+                    "has_more": start + limit < len(diaries),
+                    **(case_pdf(result, case_id) if args["include_pdf_url"] else {})}
         return await self.progress(user, case_id, diaries, args)

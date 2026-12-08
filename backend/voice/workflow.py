@@ -7,9 +7,9 @@ import json
 from time import monotonic
 from typing import Annotated
 import unicodedata
-from urllib.parse import urlsplit
 from uuid import uuid4
 
+import httpx
 from bson import ObjectId
 from pydantic import Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
@@ -18,12 +18,14 @@ from backend.config import get_settings as chatbot_settings
 from backend.db import db_errors, get_db
 from backend.resource_access import _case_filter, authorize_references
 from backend.service import APIError
-from backend.voice import api_client, transcript_service, workflow_store
+from backend.voice import api_client, evidence, transcript_service, workflow_store
+from backend.voice.diary_result import diary_context, diary_records, exact_diary, normalize_diary, url_hash
+from backend.voice.logger import log
 from backend.voice.function_tools import Arguments, Identifier, Pagination, failure
 from backend.voice.ocr_result import (
     document_classification, fir_classification_error, metadata_fields, ocr_state, ocr_text, ocr_text_ready,
 )
-from backend.voice.real_tools import CaseSelection, Conversation, DIARY_FIELDS, OCRSelection, ROOT, bounded_fields, canonical_uuid, conversation_ocr_ids, rows, select_fields
+from backend.voice.real_tools import CaseSelection, Conversation, OCRSelection, ROOT, bounded_fields, canonical_uuid, conversation_ocr_ids, rows, select_fields
 
 Correction = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
 FIR_FIELDS = {
@@ -63,25 +65,15 @@ WORKFLOW_TOOLS = {
     "get_fir_metadata": (OCRSelection, "Read FIR metadata for the verified OCR document. Never infer missing fields."),
     "get_conversation_history": (Conversation, "Read recent completed messages in the active conversation."),
     "get_user_cases": (Pagination, "List the caller's cases newest first, including the total count."),
-    "get_latest_diary": (CaseSelection, "Read the latest diary's metadata and available PDF URL."),
+    "get_latest_diary": (CaseSelection, "Read the latest diary and whether progress can go into it or will roll over. A locked diary still allows new progress on the next diary."),
     "select_case": (CaseSelection, "Select an owned case after user disambiguation. Use newest only if requested."),
     "generate_case_diary": (GenerateDiary, "Prepare diary generation from the verified FIR and its original application. Include only corrections and a separate diary summary explicitly supplied by the user. Client approval is required."),
-    "add_case_progress": (AddProgress, "Prepare the user's exact factual progress text for client approval."),
-    "request_evidence_upload": (CaseSelection, "Ask the application to upload evidence to the selected case and conversation."),
+    "add_case_progress": (AddProgress, "Collect the user's exact factual details and prepare progress for explicit client approval. Requires an existing diary. The progress API automatically uses or creates the next applicable diary after locking. Do not generate a diary first."),
+    "request_evidence_upload": (CaseSelection, "Open the separate evidence attachment picker for an existing owned case. Wait for a verified outcome before reporting success."),
+    "get_evidence_upload_status": (Arguments, "Get the current conversation's latest evidence upload attempt and verified outcome. Call for questions about whether a new upload succeeded."),
     "lock_diary": (CaseSelection, "Prepare locking the latest diary. The application must explicitly confirm the exact diary."),
 }
 WRITES = {"generate_case_diary", "add_case_progress", "lock_diary"}
-
-
-def pdf_url(value):
-    if isinstance(value, str) and len(value) <= 2048:
-        try:
-            url = urlsplit(value)
-            if url.scheme == "https" and url.hostname and not (url.username or url.password or url.query or url.fragment):
-                return value
-        except ValueError:
-            pass
-    return None
 
 
 def ocr_application(document):
@@ -182,6 +174,7 @@ class VoiceWorkflow:
         self.request_id = request_id
         self.context = {}
         self.pending = None
+        self.restored_evidence = {}
         self.supplied_application: tuple[str, str] | None = None
         self.awaiting_fir = False
         self.upload_requested = False
@@ -193,6 +186,14 @@ class VoiceWorkflow:
     async def save(self, user, **values):
         await run_in_threadpool(workflow_store.save_context, user, self.access.conversation_id, values)
         self.context.update(values)
+
+    async def save_diary(self, user, result):
+        values = diary_context(result)
+        values.pop("pdf_revision")
+        result["pdf_revision"] = await run_in_threadpool(
+            workflow_store.save_context, user, self.access.conversation_id, values, revise_pdfs=True,
+        )
+        self.context.update(values, pdf_revision=result["pdf_revision"])
 
     async def restore(self, user, conversation):
         saved = conversation.get("voice_workflow") or {}
@@ -206,17 +207,36 @@ class VoiceWorkflow:
                 case_id = None
         self.session.case_id = case_id
         self.context = {**saved, "case_id": case_id}
+        state = evidence.active_request(conversation)
+        if state:
+            try:
+                await run_in_threadpool(authorize_references, user.user_id, state["case_id"])
+                self.restored_evidence = state
+            except APIError as exc:
+                if exc.status_code != 404:
+                    raise
         self.last_fir_status = saved.get("ocr_status")
         if not self.context.get("document_id"):
             candidates = await run_in_threadpool(conversation_ocr_ids, user, self.access.conversation_id)
             if len(candidates) == 1:
                 self.context["document_id"] = next(iter(candidates))
         if case_id != saved.get("case_id") or not case_id:
-            self.context.update(diary_id=None, diary_status=None, latest_diary_url=None)
+            self.context.update(diary_context({"case_id": case_id}))
+            self.context["pdf_revision"] = saved.get("pdf_revision")
 
     def notice(self, kind, **fields):
         self.emit(kind, **fields)
         self.cue({"event": kind, **fields})
+
+    def restore_evidence_events(self):
+        state = self.restored_evidence
+        if not state:
+            return
+        public = evidence.public_state(state)
+        if public["status"] == "pending" and self.settings.enable_workflow_writes:
+            self.emit("upload_required", **evidence.request_event(state, self.access.conversation_id))
+        else:
+            self.emit("evidence.upload.status", ok=True, **public)
 
     async def document(self, document_id):
         return await self.access.read_ocr(document_id, excerpt=True, timeout=self.settings.ocr_request_timeout)
@@ -325,16 +345,65 @@ class VoiceWorkflow:
             return case_id, error
         return case_id, None
 
-    async def latest(self, case_id):
-        response = await self.access.diary_read(f"/case/{case_id}/diaries")
-        diaries = rows(response, "diaries")
+    async def latest(self, case_id, listing=None):
+        if listing is None:
+            listing = await self.access.diary_read(f"/case/{case_id}/diaries")
+        diaries = diary_records(listing, case_id)
         return diaries[-1] if diaries else None
+
+    async def pdf_listing(self, case_id, diary_id=None):
+        try:
+            response = await self.access.diary_read(f"/case/{case_id}/diaries")
+        except (APIError, TimeoutError, httpx.HTTPError, ValueError) as exc:
+            log("diary_pdf_lookup_unavailable", self.session.session_id, request_id=self.request_id,
+                diary_id=diary_id, error_type=type(exc).__name__)
+            return None
+        return response if response.get("case_id", case_id) == case_id and response.get("success") is not False else {}
+
+    async def selection_snapshot(self, user, case_id):
+        listing = await self.pdf_listing(case_id)
+        diary_id = self.context.get("diary_id") if self.context.get("case_id") == case_id else None
+        row = exact_diary(listing or {}, case_id, diary_id)
+        if not diary_id:
+            row = await self.latest(case_id, listing or {})
+            diary_id = row["diary_id"] if row else None
+        data = self.diary_result(row or {}, case_id, diary_id, listing=listing)
+        await self.save_diary(user, data)
+        return data
+
+    async def sync_case_selection(self):
+        async with self.lock:
+            case_id = self.session.case_id
+            if case_id and case_id != self.context.get("case_id"):
+                user = await self.access.authorize()
+                await run_in_threadpool(authorize_references, user.user_id, case_id)
+                self.emit("diary.pdf.context", **await self.selection_snapshot(user, case_id))
+
+    def diary_result(self, source, case_id, diary_id, *, write=False, record=None, listing=None):
+        result = normalize_diary(source, case_id, diary_id, write=write, record=record, listing=listing)
+        log("diary_pdf_normalized", self.session.session_id, request_id=self.request_id,
+            case_id=case_id, diary_id=diary_id,
+            upstream_hashes={field: url_hash(value) for field in ("diary_pdf_url", "pdf_download_url", "pdf_url", "download_url")
+                             if isinstance(value := source.get(field), str)},
+            lookup_hashes={field: url_hash(value) for field in ("pdf_url", "download_url")
+                           if isinstance(value := (record or {}).get(field), str)},
+            normalized_hash=result["pdf_url_hash"])
+        return result
 
     async def execute(self, name, args):
         async with self.lock:
             user = await self.access.authorize()
             if name == "request_fir_upload":
                 return self.request_upload(replace=True)
+            if name == "get_evidence_upload_status":
+                state = await self.evidence_state(user)
+                if state.get("case_id"):
+                    await run_in_threadpool(authorize_references, user.user_id, state["case_id"])
+                if state.get("receipt_ids") and state["status"] in ("pending", "unverified"):
+                    result = await self.verify_evidence(user, state, state["receipt_ids"])
+                    self.emit("evidence.upload.status", **result)
+                    return result
+                return {"ok": True, **evidence.public_state(state)}
             if name == "get_user_cases":
                 return await self.access.execute("get_cases", args)
             if name == "get_conversation_history":
@@ -390,30 +459,76 @@ class VoiceWorkflow:
             if error:
                 return error
             if name == "select_case":
-                await self.save(user, case_id=case_id, diary_id=None, latest_diary_url=None, diary_status=None)
-                return {"ok": True, "case_id": case_id}
+                return {"ok": True, **await self.selection_snapshot(user, case_id)}
             if name == "get_latest_diary":
-                diary = await self.latest(case_id)
+                listing = await self.access.diary_read(f"/case/{case_id}/diaries")
+                diary = await self.latest(case_id, listing)
                 if not diary or not ObjectId.is_valid(diary.get("diary_id")):
-                    return failure("DIARY_NOT_FOUND")
-                data = select_fields(diary, *DIARY_FIELDS, "pdf_status")
-                if url := pdf_url(diary.get("pdf_url")):
-                    data["pdf_url"] = url
-                await self.save(user, case_id=case_id, diary_id=diary["diary_id"],
-                                latest_diary_url=url, diary_status=data.get("status"))
-                return {"ok": True, "case_id": case_id, "diary": data}
+                    data = self.diary_result({}, case_id, None, listing=listing)
+                    await self.save_diary(user, data)
+                    return {**failure("DIARY_NOT_FOUND"), **data}
+                data = self.diary_result(diary, case_id, diary["diary_id"], listing=listing)
+                await self.save_diary(user, data)
+                return {"ok": True, "case_id": case_id, "diary": data,
+                        "progress_target": "next_diary" if diary.get("is_locked") is True else "date_appropriate_diary"}
             if not self.settings.enable_workflow_writes:
                 return failure("WRITE_DISABLED")
-            if not await self.latest(case_id):
-                return failure("DIARY_REQUIRED")
-            conversation = await run_in_threadpool(transcript_service.open_conversation, user, self.access.conversation_id)
-            if conversation.get("case_id") not in (None, case_id):
-                return failure("WORKFLOW_CONFLICT")
-            self.emit("upload_required", upload_kind="evidence", method="POST",
-                      path=f"{ROOT}/{case_id}/evidence/upload", case_id=case_id,
-                      conversation_id=self.access.conversation_id, file_field="files",
-                      category_field="evidence_category")
-            return {"ok": True, "upload_required": True}
+            state = await run_in_threadpool(evidence.create_request, user, self.access.conversation_id, case_id)
+            self.emit("upload_required", **evidence.request_event(state, self.access.conversation_id))
+            return {"ok": True, "upload_required": True, **evidence.public_state(state)}
+
+    async def evidence_state(self, user):
+        doc = await run_in_threadpool(transcript_service.open_conversation, user, self.access.conversation_id)
+        return evidence.active_request(doc)
+
+    async def evidence_control(self, control):
+        async with self.lock:
+            if not self.settings.enable_workflow_writes:
+                return failure("WRITE_DISABLED")
+            user = await self.access.authorize()
+            state = await self.evidence_state(user)
+            if state.get("request_id") != control.request_id:
+                return failure("EVIDENCE_REQUEST_INVALID")
+            await run_in_threadpool(authorize_references, user.user_id, state["case_id"])
+            if state["status"] not in ("pending", "unverified"):
+                return {"ok": True, **evidence.public_state(state)}
+            if control.type == "evidence.upload.completed":
+                if len(set(control.evidence_ids)) != len(control.evidence_ids):
+                    return failure("EVIDENCE_IDS_INVALID")
+                if state.get("receipt_ids") and set(state["receipt_ids"]) != set(control.evidence_ids):
+                    return failure("EVIDENCE_IDS_INVALID")
+                return await self.verify_evidence(user, state, control.evidence_ids)
+            else:
+                status, code = {"cancelled": ("cancelled", "EVIDENCE_CANCELLED"),
+                                "upload_error": ("failed", "EVIDENCE_UPLOAD_FAILED"),
+                                "outcome_unknown": ("unverified", "EVIDENCE_OUTCOME_UNKNOWN")}[control.reason]
+                fields = {"status": status, "code": code}
+            return await self.finish_evidence(user, state, fields)
+
+    async def verify_evidence(self, user, state, ids):
+        fields = await evidence.verify(user, self.access, state, ids)
+        if fields["status"] == "unverified" and fields["code"] == "EVIDENCE_LOOKUP_UNAVAILABLE":
+            fields["receipt_ids"] = ids
+        return await self.finish_evidence(user, state, fields)
+
+    async def finish_evidence(self, user, state, fields):
+        if not await run_in_threadpool(evidence.update_request, user, self.access.conversation_id,
+                                       state["request_id"], ("pending", "unverified"), **fields):
+            return failure("EVIDENCE_REQUEST_INVALID")
+        result = {"ok": True, **evidence.public_state({**state, **fields})}
+        if result["verified"]:
+            case_id, diary_id = state["case_id"], fields["diary_id"]
+            listing = await self.pdf_listing(case_id, diary_id)
+            row = exact_diary(listing or {}, case_id, diary_id)
+            diary = self.diary_result(row or {}, case_id, diary_id, listing=listing)
+            if not diary["case_pdf_url"] and fields.get("pdf_status") == "failed":
+                diary["case_pdf_status"] = "failed"
+            if self.session.case_id in (None, case_id):
+                self.session.case_id = case_id
+                await self.save_diary(user, diary)
+            result["diary"] = diary
+            result.update({key: diary[key] for key in ("diary_pdf_url", "case_pdf_url", "case_pdf_status")})
+        return result
 
     async def fir_request(self, user, args):
         document_id = self.context.get("document_id")
@@ -440,11 +555,12 @@ class VoiceWorkflow:
         cases = await run_in_threadpool(matching_cases, user.user_id, payload)
         if len(cases) > 1:
             case_id = self.session.case_id
-            if case_id in cases and (diary := await self.latest(case_id)):
+            listing = await self.pdf_listing(case_id) if case_id in cases else None
+            if listing and (diary := await self.latest(case_id, listing)):
                 diary_id = diary.get("diary_id")
                 if ObjectId.is_valid(diary_id):
-                    result = {"ok": True, "case_id": case_id, "diary_id": diary_id, "diary_reused": True,
-                              "diary_pdf_url": pdf_url(diary.get("pdf_url"))}
+                    result = {"ok": True, "diary_reused": True,
+                              **self.diary_result(diary, case_id, diary_id, listing=listing)}
                     return None, result
             self.emit("case_selection_required", cases=[{"id": case_id} for case_id in cases[:10]])
             return None, failure("FIR_MULTIPLE_CASES")
@@ -480,8 +596,7 @@ class VoiceWorkflow:
             body, error = await self.fir_request(user, args)
             if error:
                 if error["ok"]:
-                    await self.save(user, case_id=error["case_id"], diary_id=error["diary_id"],
-                                    latest_diary_url=error["diary_pdf_url"])
+                    await self.save_diary(user, error)
                     self.emit("diary_generated", **error)
                 return error
             path = f"{ROOT}/process-fir-payload"
@@ -505,6 +620,7 @@ class VoiceWorkflow:
             else:
                 path, body = f"{ROOT}/case/{case_id}/progress", {"progress": args["progress"]}
                 preview["progress"] = args["progress"]
+                preview["progress_target"] = "next_diary" if diary.get("is_locked") is True else "date_appropriate_diary"
 
         body["conversation_id"] = self.access.conversation_id
         if name == "generate_case_diary":
@@ -515,6 +631,8 @@ class VoiceWorkflow:
         fields = {"verified_document_id": body["firDocument"]} if name == "generate_case_diary" else {}
         self.emit("confirmation_required", confirmation_id=identifier, operation=name, preview=preview,
                   expires_in_seconds=90, **fields)
+        if name == "add_case_progress":
+            return {**failure("CONFIRMATION_REQUIRED"), "progress_target": preview["progress_target"]}
         return failure("CONFIRMATION_REQUIRED")
 
     async def confirm(self, confirmation_id, approved):
@@ -562,7 +680,19 @@ class VoiceWorkflow:
         key = hashlib.sha256(fingerprint.encode()).hexdigest()
         attempt, prior = await run_in_threadpool(workflow_store.claim, user, self.access.conversation_id, key)
         if not attempt:
-            return {**prior, "duplicate": True} if prior else failure("WRITE_OUTCOME_UNKNOWN")
+            if not prior:
+                return failure("WRITE_OUTCOME_UNKNOWN")
+            case_id = await run_in_threadpool(authorize_references, user.user_id, prior["case_id"])
+            diary_id = prior["diary_id"]
+            listing = await self.pdf_listing(case_id, diary_id)
+            record = exact_diary(listing or {}, case_id, diary_id)
+            snapshot = self.diary_result(record or {}, case_id, diary_id, listing=listing)
+            result = {**prior, **snapshot, "duplicate": True}
+            # The stored write aliases describe a past case PDF publication.
+            result.update(pdf_download_url=snapshot["case_pdf_url"], download_url=snapshot["case_pdf_url"])
+            self.session.case_id = case_id
+            await self.save_diary(user, result)
+            return result
 
         trace = api_client.tool_context.set((self.session.session_id, self.request_id, name, action["id"]))
         try:
@@ -579,13 +709,16 @@ class VoiceWorkflow:
                 or not ObjectId.is_valid(diary_id) or (action["case_id"] and case_id != action["case_id"])
                 or (name == "generate_case_diary" and not (upstream.get("db_saved") or upstream.get("diary_reused")))
                 or (name == "add_case_progress" and not ObjectId.is_valid(upstream.get("entry_id")))
-                or (name == "lock_diary" and upstream.get("is_locked") is not True)):
+                or (name == "lock_diary" and (upstream.get("is_locked") is not True
+                                                or path != f"{ROOT}/diary/{diary_id}/lock"))):
             return failure("WRITE_OUTCOME_UNKNOWN")
         case_id = await run_in_threadpool(authorize_references, user.user_id, case_id)
-        result = {"ok": True, "case_id": case_id, "diary_id": diary_id,
-                  "pdf_status": upstream.get("pdf_status") if upstream.get("pdf_status") in ("current", "failed") else None,
-                  "diary_pdf_url": pdf_url(upstream.get("diary_pdf_url")),
-                  "pdf_download_url": pdf_url(upstream.get("pdf_download_url"))}
+        listing = await self.pdf_listing(case_id, diary_id)
+        record = exact_diary(listing or {}, case_id, diary_id)
+        if name == "lock_diary" and record is not None and record.get("is_locked") is False:
+            log("diary_pdf_lookup_inconsistent", self.session.session_id, request_id=self.request_id, diary_id=diary_id)
+            record = None
+        result = {"ok": True, **self.diary_result(upstream, case_id, diary_id, write=True, record=record, listing=listing)}
         if name == "generate_case_diary":
             result["diary_reused"] = upstream.get("diary_reused") is True
         if name == "add_case_progress":
@@ -594,6 +727,5 @@ class VoiceWorkflow:
             result["is_locked"] = True
         await run_in_threadpool(workflow_store.complete, user, self.access.conversation_id, key, attempt, result)
         self.session.case_id = case_id
-        await self.save(user, case_id=case_id, diary_id=diary_id, latest_diary_url=result["diary_pdf_url"],
-                        diary_status="LOCKED" if name == "lock_diary" else "OPEN")
+        await self.save_diary(user, result)
         return result

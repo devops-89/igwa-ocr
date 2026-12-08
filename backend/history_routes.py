@@ -3,7 +3,7 @@
 import os
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 
 from backend import history_service as svc
 from backend.csrf import WRITE_OPENAPI
@@ -61,15 +61,20 @@ def get_conversation(conversation_id: str, user: AuthenticatedUser = Depends(req
 def list_messages(
     conversation_id: str,
     request: Request,
+    response: Response,
     format: Literal["flutter", "raw"] = Query(default="flutter"),
     limit: int | None = Query(default=None, description="Number of messages per page in raw format."),
     cursor: str | None = Query(default=None, max_length=512, description="`next_cursor` to load older messages in raw format."),
     user: AuthenticatedUser = Depends(require_user),
 ):
-    if format == "raw" and request.url.path.endswith("/messages"):
+    original_pdfs = request.url.path.endswith("/messages")
+    if original_pdfs:
+        response.headers["Cache-Control"] = "private, no-store"
+    if format == "raw" and original_pdfs:
         return {"success": True, "data": svc.list_messages(user, conversation_id, limit=limit, cursor=cursor)}
     return {"success": True, "status_code": 200,
-            "data": svc.conversation_turns(user, conversation_id, _diary_base_url(request))}
+            "data": svc.conversation_turns(user, conversation_id, _diary_base_url(request),
+                                           original_pdfs=original_pdfs)}
 
 
 @router.patch("/{conversation_id}", response_model=ConversationEnvelope, openapi_extra=WRITE_OPENAPI)

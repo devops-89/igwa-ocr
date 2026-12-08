@@ -1,6 +1,7 @@
 ﻿'use strict';
 
 const assert = require('node:assert/strict');
+const { createHash, webcrypto } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
@@ -12,18 +13,28 @@ const document = {
       elements.set(id, {
         value: '', textContent: '', disabled: false,
         addEventListener() {}, close() {}, showModal() {}, replaceChildren() {},
+        setAttribute(name, value) { this[name] = value; },
+        getAttribute(name) { return this[name] ?? null; },
+        removeAttribute(name) { delete this[name]; },
       });
     }
     return elements.get(id);
   },
 };
 const context = vm.createContext({
-  document, window: { addEventListener() {} }, performance: { now: () => 100 },
+  document, URL, crypto: webcrypto, TextEncoder, window: { addEventListener() {} }, performance: { now: () => 100 },
   requestAnimationFrame() {}, clearTimeout() {}, setTimeout() {},
   fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
 });
 const dashboard = path.join(__dirname, '../../static/voice/dashboard.js');
 vm.runInContext(fs.readFileSync(dashboard, 'utf8'), context, { filename: dashboard });
+
+if (process.argv.includes('--pdf-snapshot')) {
+  const { snapshot, case_pdf_url, diary_pdf_url } = JSON.parse(fs.readFileSync(0, 'utf8'));
+  vm.runInContext('diary', context)({}, snapshot);
+  assert.equal(document.getElementById('pdf').getAttribute('href'), case_pdf_url);
+  assert.equal(document.getElementById('individual-pdf').getAttribute('href'), diary_pdf_url);
+}
 
 const render = vm.runInContext('renderReview', context);
 const permitted = vm.runInContext('authorizedReview', context);
@@ -55,3 +66,99 @@ for (const key of ['application', 'fIRDate', 'conversation_id', 'summary', 'case
 assert.equal(permitted({ ...session, ocrText: 'unrelated text' }, {
   ...event, preview: { ...body, application: '  ' },
 }), false);
+
+const receive = vm.runInContext('receive', context);
+const evidenceSession = { ready: true, writes: true, id: conversation, documentId, verifiedDocument: documentId };
+context.testEvidenceSession = evidenceSession;
+vm.runInContext('session = testEvidenceSession', context);
+const evidenceCase = 'aaaaaaaaaaaaaaaaaaaaaaaa';
+const requestId = 'b55ce045-74b6-4da2-b60d-c90ef25ed730';
+receive(evidenceSession, { type: 'upload_required', upload_kind: 'evidence', request_id: requestId,
+  conversation_id: conversation, case_id: evidenceCase, method: 'POST',
+  path: '/python/api/' + evidenceCase + '/evidence/upload', file_field: 'files', category_field: 'evidence_category' });
+assert.equal(document.getElementById('evidence-files').disabled, false);
+assert.equal(evidenceSession.evidence.status, 'pending');
+assert.equal(evidenceSession.verifiedDocument, documentId);
+assert.equal(evidenceSession.uploadRequested, undefined);
+receive(evidenceSession, { type: 'evidence.upload.status', request_id: requestId, case_id: evidenceCase,
+  status: 'cancelled', verified: false });
+assert.equal(document.getElementById('evidence-files').disabled, true);
+assert.equal(evidenceSession.documentId, documentId);
+
+const renderDiary = vm.runInContext('diary', context);
+const applyPdfSnapshot = vm.runInContext('applyPdfSnapshot', context);
+const pdf = document.getElementById('pdf');
+const individual = document.getElementById('individual-pdf');
+const diarySession = { contextVersion: 0 };
+const caseId = 'aaaaaaaaaaaaaaaaaaaaaaaa';
+const diaryId = 'bbbbbbbbbbbbbbbbbbbbbbbb';
+const nextId = 'cccccccccccccccccccccccc';
+const exact = 'https://Example.blob.vercel-storage.com/case_diaries/Diary%2fVersion.pdf';
+const cumulative = 'https://Example.invalid/Complete%2fCase.pdf?sig=A%2fB';
+renderDiary(diarySession, { case_id: caseId, diary_id: diaryId, diary_pdf_url: exact,
+  pdf_status: 'current', case_pdf_url: cumulative, pdf_download_url: 'https://example.invalid/older.pdf' });
+assert.equal(pdf.getAttribute('href'), cumulative);
+assert.equal(individual.getAttribute('href'), exact);
+assert.equal(diarySession.diaryId, diaryId);
+renderDiary(diarySession, { case_id: caseId, diary_id: nextId, download_url: cumulative, pdf_status: 'current' });
+assert.equal(diarySession.diaryId, nextId);
+assert.equal(pdf.hidden, true);
+assert.equal(pdf.href, undefined);
+
+const expectedHash = createHash('sha256').update(exact).digest('hex');
+renderDiary(diarySession, { case_id: caseId, diary_id: nextId, diary_pdf_url: exact, pdf_url_hash: expectedHash });
+(async () => {
+  for (let tick = 0; tick < 20; tick++) {
+    const events = vm.runInContext('logs', context);
+    if (events.some(row => row.pdf_url_hash === expectedHash && row.dashboard_pdf_hash === expectedHash)) {
+      assert.equal(JSON.stringify(events).includes(exact), false);
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail('Missing dashboard URL hash');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+renderDiary(diarySession, { case_id: caseId, diary: { diary_id: nextId, download_url: exact, status: 'LOCKED' } });
+assert.equal(individual.href, exact);
+assert.equal(pdf.href, undefined);
+assert.equal(diarySession.diaryStatus, 'LOCKED');
+renderDiary(diarySession, { case_id: caseId, diary_id: nextId, diary_pdf_url: exact, pdf_status: 'failed' });
+assert.equal(pdf.href, undefined);
+assert.equal(individual.href, undefined);
+renderDiary(diarySession, { case_id: caseId, diary_id: nextId, latest_diary_url: exact, pdf_status: 'current' });
+assert.equal(individual.href, exact);
+assert.equal(pdf.href, undefined);
+renderDiary(diarySession, { case_id: caseId, diary_id: nextId, diary_pdf_url: null, pdf_url: exact });
+assert.equal(individual.href, undefined);
+
+applyPdfSnapshot(diarySession, { case_id: caseId, diary_id: nextId, case_pdf_url: cumulative,
+  diary_pdf_url: exact, pdf_revision: 4 });
+assert.equal(applyPdfSnapshot(diarySession, { case_id: caseId, diary_id: diaryId, pdf_revision: 3 }), false);
+assert.equal(pdf.getAttribute('href'), cumulative);
+assert.equal(individual.getAttribute('href'), exact);
+applyPdfSnapshot(diarySession, { case_id: nextId, pdf_revision: 5, case_pdf_status: 'failed' });
+assert.equal(pdf.href, undefined);
+assert.equal(individual.href, undefined);
+assert.equal(applyPdfSnapshot(diarySession, { case_id: caseId, case_pdf_url: cumulative, pdf_revision: 4 }, true), false);
+assert.equal(pdf.href, undefined);
+
+const refreshContext = vm.runInContext('refreshContext', context);
+Object.assign(diarySession, { id: conversation, abort: new AbortController(), uploadRevision: 0 });
+context.testDiarySession = diarySession;
+vm.runInContext('session = testDiarySession', context);
+(async () => {
+  let finish;
+  context.fetch = () => new Promise(resolve => { finish = resolve; });
+  const request = refreshContext(diarySession);
+  const refreshed = { case_id: nextId, diary_id: diaryId, case_pdf_url: cumulative,
+    diary_pdf_url: exact, pdf_revision: 5 };
+  applyPdfSnapshot(diarySession, { ...refreshed, case_pdf_url: null, pdf_revision: 6 });
+  finish({ ok: true, status: 200, json: async () => refreshed });
+  await request;
+  assert.equal(pdf.href, undefined);
+
+  context.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ...refreshed, pdf_revision: 6 }) });
+  await refreshContext(diarySession);
+  assert.equal(pdf.getAttribute('href'), cumulative);
+  assert.equal(individual.getAttribute('href'), exact);
+})().catch(error => { console.error(error); process.exitCode = 1; });

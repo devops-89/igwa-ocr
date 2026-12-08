@@ -84,16 +84,17 @@ def _dispatch_chat(payload: ChatRequest, request: Request, user: AuthenticatedUs
     response_model=ChatResponse,
     response_model_exclude_none=True,
 )
-@chat_router.post(
-    "/chat/",
-    description=(
-        "Create with a null or omitted conversation_id, or continue an owned chatbot, OCR or Case Diary "
-        "conversation. MongoDB chat returns conversation_id and automatically loads authorized OCR context."
-    ),
-    openapi_extra=csrf.WRITE_OPENAPI,
-    response_model=ChatResponse,
-    response_model_exclude_none=True,
-)
+# @chat_router.post(
+#     "/chat/",
+#     description=(
+#         "Create with a null or omitted conversation_id, or continue an owned chatbot, OCR or Case Diary "
+#         "conversation. MongoDB chat returns conversation_id and automatically loads authorized OCR context."
+#     ),
+#     openapi_extra=csrf.WRITE_OPENAPI,
+#     response_model=ChatResponse,
+#     response_model_exclude_none=True,
+# )/
+
 def chat_v1(
     request: Request,
     user: AuthenticatedUser = Depends(require_user),

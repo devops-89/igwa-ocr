@@ -73,12 +73,38 @@
     </section>
 
     <section>
+      <div class="panel-heading"><h2>Evidence upload</h2></div>
+      <p>Case ID <output id="evidence-case">—</output></p>
+      <label for="evidence-files">Evidence files</label>
+      <input id="evidence-files" type="file" multiple disabled>
+      <label for="evidence-category">Category for selected files</label>
+      <select id="evidence-category">
+        <option value="PHOTOGRAPH">Photograph</option><option value="PDF_REPORT">PDF report</option>
+        <option value="DOCUMENT">Document</option><option value="VIDEO">Video</option>
+        <option value="AUDIO">Audio</option><option value="OTHER">Other</option>
+      </select>
+      <label for="evidence-description">Description (optional)</label>
+      <input id="evidence-description" maxlength="2000" autocomplete="off">
+      <div class="row">
+        <button id="evidence-send" class="primary" disabled>Upload evidence</button>
+        <button id="evidence-cancel" disabled>Cancel evidence upload</button>
+        <button id="evidence-refresh" disabled>Refresh evidence list</button>
+      </div>
+      <progress id="evidence-progress" hidden aria-label="Uploading and verifying evidence"></progress>
+      <p id="evidence-status" role="status">Ask the assistant to upload evidence for a case.</p>
+      <p>Evidence in this case <output id="evidence-count">—</output></p>
+      <ul id="evidence-list"></ul>
+    </section>
+
+    <section>
       <div class="panel-heading"><h2>Case Diary</h2></div>
       <p id="write-status">Connect to check the server and session write permissions.</p>
       <p id="case-status" role="status"></p><ul id="cases"></ul>
       <dl><dt>Case ID</dt><dd id="case-id">—</dd><dt>Diary ID</dt><dd id="diary-id">—</dd>
         <dt>Diary status</dt><dd id="diary-status">—</dd><dt>PDF status</dt><dd id="pdf-status">—</dd></dl>
-      <a id="pdf" hidden target="_blank" rel="noopener noreferrer">Open PDF</a><p id="pdf-address" class="hint wrap"></p>
+      <a id="pdf" hidden target="_blank" rel="noopener noreferrer">Open PDF</a>
+      <a id="individual-pdf" hidden target="_blank" rel="noopener noreferrer">Open Individual Diary</a>
+      <p id="pdf-address" class="hint wrap"></p>
       <p id="diary-result" role="status"></p>
     </section>
 

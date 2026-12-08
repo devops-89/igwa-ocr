@@ -9,6 +9,7 @@ from bson import ObjectId
 from pydantic import BaseModel
 
 from backend.history_repo import conversation_public
+from backend.history_pdf import pdf_fields, pdf_reference
 from backend.history_schema import ConversationCaseMetadata
 from backend.resource_access import _case_filter
 from backend.service import APIError
@@ -188,7 +189,7 @@ class HistoryView:
             "created_at": _iso(public["created_at"]), "updated_at": _iso(public["updated_at"]),
         }
 
-    def detail(self, doc):
+    def detail(self, doc, *, original_pdfs=False):
         case = self.case(doc.get("case_id"))
         if doc.get("case_id") and case is None:
             raise APIError(404, "conversation_not_found", "Conversation not found.")
@@ -196,6 +197,7 @@ class HistoryView:
         diary = self.diary(case_id)
         scope = {"conversation_id": doc["_id"], "user_id": self.owner, "status": "completed"}
         turns = []
+        uploads = []
         pending = {}
         for message in self.repo.messages.find(scope).sort("sequence_number", 1):
             source = message.get("source") or "chatbot"
@@ -208,6 +210,14 @@ class HistoryView:
                 turn = self._turn(doc, case_id, message, previous)
                 if turn:
                     turns.append(turn)
+                    if original_pdfs and turn["action"] == "ocr":
+                        reference = pdf_reference(previous or {})
+                        if reference == turn["response"]["document_id"]:
+                            uploads.append((turn["response"], reference))
+        if uploads:
+            originals = pdf_fields(self.owner, doc["_id"], (ref for _, ref in uploads))
+            for response, reference in uploads:
+                response["data"] = {**(response.get("data") or {}), **originals[reference]}
         summary = self.summary(doc, self.repo.message_count(self.owner, doc["_id"]), case, diary)
         return {
             **summary, "id": summary["conversation_id"], "diary_id": str(diary["_id"]) if diary else None,

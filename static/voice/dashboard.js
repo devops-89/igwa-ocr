@@ -54,6 +54,8 @@ function log(direction, type, event = {}, s = session) {
     document_id: safeIdentifier(payload.document_id || s?.documentId, uuid),
     case_id: safeIdentifier(payload.case_id || s?.caseId, objectId),
     diary_id: safeIdentifier(payload.diary_id || s?.diaryId, objectId),
+    pdf_url_hash: safeIdentifier(payload.diary?.pdf_url_hash || payload.pdf_url_hash, /^[0-9a-f]{64}$/),
+    dashboard_pdf_hash: safeIdentifier(event.dashboard_pdf_hash, /^[0-9a-f]{64}$/),
     error_code: code,
     error_message: code && (safeMessages[code] || 'The operation reported a status code.'),
   });
@@ -135,6 +137,7 @@ function controls() {
   el('upload').disabled = !ready || !s?.workflow || !el('file').files.length
     || Boolean(s.uploadRequested === true || s.uploading || s.pendingDocument);
   el('upload-progress').hidden = !busy;
+  evidenceControls();
   el('cancel-upload').disabled = !s?.id || s.ending || !(s.uploadRequested || s.uploading || s.pendingDocument);
   if (s?.confirmation) renderReview(s);
   el('history-connect').disabled = !el('history-select').value || Boolean(s?.ending);
@@ -507,32 +510,216 @@ el('upload').onclick = () => {
   else requestUpload(s);
 };
 
+const evidenceTypes = {
+  PHOTOGRAPH: '.jpg,.jpeg,.png,.webp,.heic,.heif,.bmp', PDF_REPORT: '.pdf',
+  DOCUMENT: '.doc,.docx', VIDEO: '.mp4,.mov,.avi,.mkv,.webm,.m4v,.3gp',
+  AUDIO: '.mp3,.wav,.aac,.m4a,.ogg,.flac,.amr', OTHER: '.txt',
+};
+
+function evidenceControls() {
+  const s = session;
+  const pending = s?.evidence?.status === 'pending';
+  const busy = Boolean(s?.evidenceOperation);
+  el('evidence-files').disabled = !s?.ready || !s.writes || !pending || busy;
+  el('evidence-send').disabled = el('evidence-files').disabled || !el('evidence-files').files?.length;
+  el('evidence-cancel').disabled = !s?.ready || !s.writes || !pending;
+  el('evidence-refresh').disabled = !s?.ready || !(s.evidence?.case_id || s.caseId);
+  el('evidence-progress').hidden = !busy;
+}
+
+function evidenceState(s, update) {
+  if (!update?.request_id) return;
+  const previous = s.evidence;
+  if (previous?.request_id !== update.request_id) {
+    s.evidenceOperation?.abort();
+    s.evidenceOperation = null;
+    el('evidence-files').value = '';
+    el('evidence-description').value = '';
+    el('evidence-list').replaceChildren();
+    put('evidence-count', '—');
+  }
+  s.evidence = update;
+  put('evidence-case', update.case_id || '—');
+  const status = {
+    pending: 'Choose evidence files and select Upload evidence.',
+    completed: (update.count || 0) + ' evidence file(s) verified'
+      + (update.pdf_status === 'failed' ? ' ? PDF publishing failed' : ''),
+    cancelled: 'Evidence upload cancelled.',
+    failed: 'Evidence upload failed. Check the file type and category.',
+    unverified: 'Evidence outcome is unverified. Check the case evidence list before retrying.',
+  };
+  put('evidence-status', status[update.status] || 'Evidence status unavailable.');
+  evidenceControls();
+}
+
+async function refreshEvidence(s = session) {
+  const caseId = s?.evidence?.case_id || s?.caseId;
+  if (!s || !objectId.test(caseId)) return;
+  const version = s.evidenceListVersion = (s.evidenceListVersion || 0) + 1;
+  try {
+    const result = await request('evidence.list', '/evidence/' + s.id + '/' + caseId,
+      { token: s.token, signal: s.abort.signal }, s);
+    if (session !== s || s.ending || version !== s.evidenceListVersion
+        || (s.evidence?.case_id || s.caseId) !== caseId || result.case_id !== caseId) return;
+    const list = el('evidence-list');
+    list.replaceChildren();
+    put('evidence-case', caseId);
+    put('evidence-count', result.count);
+    for (const row of result.evidence) {
+      const item = document.createElement('li');
+      item.textContent = [row.originalFilename, row.evidenceCategory, row.evidenceId].filter(Boolean).join(' ? ');
+      try {
+        const url = new URL(row.url);
+        if (url.protocol === 'https:' && !url.username && !url.password && !url.hash) {
+          const link = document.createElement('a');
+          link.textContent = 'Open file';
+          link.href = row.url;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          item.append(' ? ', link);
+        }
+      } catch { /* No validated file reference. */ }
+      list.append(item);
+    }
+  } catch {
+    if (session === s && !s.ending && version === s.evidenceListVersion) put('evidence-count', 'Unavailable');
+  }
+}
+
+async function uploadEvidence() {
+  const s = session;
+  const state = s?.evidence;
+  const files = [...el('evidence-files').files];
+  if (!s?.ready || !s.writes || state?.status !== 'pending' || s.evidenceOperation || files.length === 0) return;
+  if (files.length > 10 || files.some(file => file.size > 50 * 1024 * 1024)
+      || files.reduce((size, file) => size + file.size, 0) > 100 * 1024 * 1024) {
+    put('evidence-status', 'Select up to 10 files, 50 MiB each and 100 MiB total.');
+    return;
+  }
+  const operation = s.evidenceOperation = new AbortController();
+  const body = new FormData();
+  for (const file of files) {
+    body.append('files', file, file.name);
+    body.append('evidence_category', el('evidence-category').value);
+  }
+  body.append('description', el('evidence-description').value);
+  body.append('conversation_id', s.id);
+  put('evidence-status', 'Uploading evidence?');
+  evidenceControls();
+  let verifying = false;
+  try {
+    const response = await fetch(base + '/evidence/' + s.id + '/' + state.case_id + '/' + state.request_id, {
+      method: 'POST', headers: { Authorization: 'Bearer ' + s.token }, body,
+      cache: 'no-store', credentials: 'omit', signal: operation.signal,
+    });
+    const data = await response.json();
+    log('HTTP', 'evidence.upload', { http_status: response.status, case_id: state.case_id }, s);
+    if (session !== s || s.evidenceOperation !== operation) return;
+    const ids = data.evidence?.map(row => row.evidenceId) || [];
+    if ((response.ok || response.status === 502) && data.conversation_id === s.id && data.case_id === state.case_id
+        && ids.length === files.length && ids.every(id => typeof id === 'string' && id.length <= 128)) {
+      verifying = send(s, 'evidence.upload.completed', { request_id: state.request_id, evidence_ids: ids });
+      if (verifying) put('evidence-status', 'Verifying with the Diary service?');
+    } else {
+      const reason = response.status >= 500 || response.status === 409 ? 'outcome_unknown' : 'upload_error';
+      send(s, 'evidence.upload.failed', { request_id: state.request_id, reason });
+      evidenceState(s, { ...state, status: reason === 'upload_error' ? 'failed' : 'unverified' });
+    }
+  } catch {
+    if (session === s && s.evidenceOperation === operation) {
+      send(s, 'evidence.upload.failed', { request_id: state.request_id, reason: 'outcome_unknown' });
+      evidenceState(s, { ...state, status: 'unverified' });
+    }
+  } finally {
+    if (!verifying && s.evidenceOperation === operation) s.evidenceOperation = null;
+    if (session === s) evidenceControls();
+  }
+}
+
+el('evidence-files').onchange = evidenceControls;
+el('evidence-category').onchange = () => { el('evidence-files').accept = evidenceTypes[el('evidence-category').value]; };
+el('evidence-files').accept = evidenceTypes.PHOTOGRAPH;
+el('evidence-send').onclick = uploadEvidence;
+el('evidence-refresh').onclick = () => refreshEvidence();
+el('evidence-cancel').onclick = () => {
+  const s = session;
+  if (!s?.writes || s.evidence?.status !== 'pending') return;
+  const reason = s.evidenceOperation ? 'outcome_unknown' : 'cancelled';
+  s.evidenceOperation?.abort();
+  s.evidenceOperation = null;
+  send(s, 'evidence.upload.failed', { request_id: s.evidence.request_id, reason });
+  evidenceState(s, { ...s.evidence, status: reason === 'cancelled' ? 'cancelled' : 'unverified' });
+};
+
+function validatedPdfUrl(value) {
+  if (typeof value !== 'string' || value.length > 2048 || /[\s\u0000-\u0020\u007f\\]/.test(value)
+      || !/^https:\/\/[^/?#@]+(?:[/?#]|$)/i.test(value)) return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && url.hostname && !url.username && !url.password) return value;
+  } catch { /* Invalid links are unavailable. */ }
+  return undefined;
+}
+
+function traceDiaryPdf(s, address, expectedHash) {
+  if (!address || !globalThis.crypto?.subtle) return;
+  const ids = { case_id: s.caseId, diary_id: s.diaryId };
+  crypto.subtle.digest('SHA-256', new TextEncoder().encode(address)).then(value => {
+    const hash = Array.from(new Uint8Array(value), byte => byte.toString(16).padStart(2, '0')).join('');
+    log('browser', 'diary.pdf.rendered', { ...ids, pdf_url_hash: expectedHash, dashboard_pdf_hash: hash }, s);
+  }).catch(() => {});
+}
+
 function diary(s, result) {
-  if ('diary_id' in result && result.diary_id !== s.diaryId) {
-    s.pdfStatus = s.diaryStatus = null;
+  const row = result.diary || result;
+  const caseId = row.case_id ?? result.case_id ?? null;
+  const diaryId = row.diary_id ?? null;
+  const matches = (!result.diary || ((!result.case_id || result.case_id === caseId)
+    && (!result.diary_id || result.diary_id === diaryId))) && Boolean(caseId && diaryId);
+  const status = matches ? row.pdf_status ?? null : null;
+  // A present canonical field (including null) wins. Write aliases for the
+  // cumulative case PDF must never appear under the individual diary link.
+  let address;
+  if (matches && status !== 'failed' && status !== 'outdated') {
+    if (Object.hasOwn(row, 'diary_pdf_url')) address = validatedPdfUrl(row.diary_pdf_url);
+    else if (Object.hasOwn(row, 'latest_diary_url')) address = validatedPdfUrl(row.latest_diary_url);
+    else address = validatedPdfUrl(row.pdf_url) || (result.diary && validatedPdfUrl(row.download_url));
   }
-  if ('case_id' in result) s.caseId = result.case_id;
-  if ('diary_id' in result) s.diaryId = result.diary_id;
-  if ('pdf_status' in result) s.pdfStatus = result.pdf_status;
-  if ('diary_status' in result) s.diaryStatus = result.diary_status;
-  if (result.is_locked === true) s.diaryStatus = 'LOCKED';
-  const address = result.diary_pdf_url || result.pdf_download_url || result.latest_diary_url;
-  if (address || 'latest_diary_url' in result || 'diary_pdf_url' in result) {
-    s.pdfUrl = undefined;
-    try {
-      const url = new URL(address);
-      if (url.protocol === 'https:' && !url.username && !url.password) s.pdfUrl = url.href;
-    } catch { /* No authorized URL was returned. */ }
+  const caseStatus = row.case_pdf_status ?? result.case_pdf_status ?? null;
+  const caseAddress = caseId && (!result.case_id || result.case_id === caseId)
+    && !['failed', 'outdated'].includes(caseStatus)
+    ? validatedPdfUrl(Object.hasOwn(row, 'case_pdf_url') ? row.case_pdf_url : result.case_pdf_url)
+    : undefined;
+  Object.assign(s, {
+    caseId, diaryId: matches ? diaryId : null, pdfStatus: status === 'current' && !address ? 'outdated' : status,
+    diaryStatus: matches ? row.diary_status || row.status || (row.is_locked === true ? 'LOCKED' : null) : null,
+    pdfUrl: caseAddress,
+  });
+  put('case-id', s.caseId || '?');
+  put('diary-id', s.diaryId || '?');
+  put('diary-status', s.diaryStatus || '?');
+  put('pdf-status', caseStatus || (caseAddress ? 'Available' : '—'));
+  for (const [id, url] of [['pdf', caseAddress], ['individual-pdf', address]]) {
+    const link = el(id);
+    link.hidden = !url;
+    if (url) link.setAttribute('href', url);
+    else link.removeAttribute('href');
   }
-  put('case-id', s.caseId || '—');
-  put('diary-id', s.diaryId || '—');
-  put('diary-status', s.diaryStatus || '—');
-  put('pdf-status', s.pdfStatus || (s.pdfUrl ? 'Available' : '—'));
-  const link = el('pdf');
-  link.hidden = !s.pdfUrl;
-  if (s.pdfUrl) link.href = s.pdfUrl;
-  else link.removeAttribute('href');
-  put('pdf-address', s.pdfUrl || '');
+  put('pdf-address', caseAddress || '');
+  traceDiaryPdf(s, el('individual-pdf').getAttribute('href'), row.pdf_url_hash);
+}
+
+function applyPdfSnapshot(s, result, fromContext = false) {
+  const revision = result.diary?.pdf_revision ?? result.pdf_revision;
+  if (Number.isSafeInteger(revision)) {
+    if (revision < (s.pdfRevision ?? 0) || (!fromContext && revision === s.pdfRevision)) return false;
+    s.pdfRevision = revision;
+  } else if (s.pdfRevision != null && !fromContext) {
+    return false;
+  }
+  if (!fromContext) s.contextVersion++;
+  diary(s, result);
+  return true;
 }
 
 async function refreshContext(s, restoreOcr = false) {
@@ -540,8 +727,15 @@ async function refreshContext(s, restoreOcr = false) {
   const contextVersion = ++s.contextVersion;
   try {
     const data = await request('voice.context', '/context/' + s.id, { token: s.token, signal: s.abort.signal }, s);
-    if (session !== s || s.ending || contextVersion !== s.contextVersion) return;
-    diary(s, data);
+    if (session !== s || s.ending) return;
+    if (contextVersion === s.contextVersion) {
+      applyPdfSnapshot(s, data, true);
+      if (!s.evidence && data.evidence_upload?.request_id) {
+        evidenceState(s, data.evidence_upload);
+        refreshEvidence(s);
+      }
+      evidenceControls();
+    }
     if (restoreOcr && revision === s.uploadRevision
         && ['processing', 'READY', 'UNSUPPORTED_DOCUMENT', 'OCR_METADATA_UNAVAILABLE'].includes(data.ocr_status)
         && uuid.test(data.document_id)) {
@@ -550,7 +744,10 @@ async function refreshContext(s, restoreOcr = false) {
       ocrDetails(s, data.document_id);
     }
   } catch (error) {
-    if (session === s && !s.ending) put('diary-result', 'Could not load saved workflow context. ' + error.message);
+    if (session === s && !s.ending && contextVersion === s.contextVersion) {
+      diary(s, { case_id: s.caseId, diary_id: s.diaryId, diary_status: s.diaryStatus });
+      put('diary-result', 'Could not load saved workflow context. ' + error.message);
+    }
   }
 }
 
@@ -658,6 +855,7 @@ function receive(s, event) {
       syncCapture(s);
       put('connection', 'Connected');
       controls();
+      refreshContext(s);
       maybeAutoUpload();
       break;
     case 'transcript.user':
@@ -678,10 +876,16 @@ function receive(s, event) {
       s.player?.port.postMessage({ type: 'complete', generation: event.generation });
       break;
     case 'upload_required':
-      if (event.upload_kind !== 'fir') {
-        put('diary-result', 'The assistant requested evidence. This file picker handles FIR PDFs.');
+      if (event.upload_kind === 'evidence') {
+        if (event.conversation_id === s.id && objectId.test(event.case_id) && uuid.test(event.request_id)
+            && event.method === 'POST' && event.path === '/python/api/' + event.case_id + '/evidence/upload'
+            && event.file_field === 'files' && event.category_field === 'evidence_category'
+            && s.evidence?.request_id !== event.request_id) {
+          evidenceState(s, { ...event, status: 'pending' });
+        }
         break;
       }
+      if (event.upload_kind !== 'fir') break;
       if (event.conversation_id !== s.id || event.method !== 'POST' || event.path !== '/python/ocr/upload'
           || event.file_field !== 'file' || s.uploading || s.pendingDocument) break;
       resetUpload(s, 'Upload requested. Select a PDF and click Upload PDF.');
@@ -703,6 +907,19 @@ function receive(s, event) {
         controls();
       }
       break;
+    case 'evidence.upload.status':
+      if (event.request_id === s.evidence?.request_id
+          || (!s.evidence && uuid.test(event.request_id) && objectId.test(event.case_id))) {
+        s.evidenceOperation = null;
+        evidenceState(s, { ...s.evidence, ...event, status: event.status || 'unverified' });
+        if (event.verified) {
+          refreshEvidence(s);
+          if (event.diary?.pdf_revision != null && (!s.caseId || event.case_id === s.caseId)) {
+            applyPdfSnapshot(s, event);
+          }
+        }
+      }
+      break;
     case 'case_selection_required': {
       const results = el('cases');
       results.replaceChildren();
@@ -719,10 +936,13 @@ function receive(s, event) {
         offerApplication(s, event.document_id || s.verifiedDocument);
         put('diary-result', 'Verify and provide the verbatim original application, then request a new review.');
       }
-      if (event.ok && ['select_case', 'get_latest_diary'].includes(event.tool)) {
+      if (event.result && ['select_case', 'get_latest_diary'].includes(event.tool)) {
         if (event.tool === 'select_case') { put('case-status', 'Case selected'); el('cases').replaceChildren(); }
-        refreshContext(s);
+        applyPdfSnapshot(s, event.result);
       }
+      break;
+    case 'diary.pdf.context':
+      applyPdfSnapshot(s, event);
       break;
     case 'fir.application.result':
       if (event.ok && event.document_id === s.applicationTarget) {
@@ -743,7 +963,11 @@ function receive(s, event) {
     case 'progress_added':
     case 'diary_locked': {
       const result = event.result || event;
-      if (result.ok) { s.contextVersion++; diary(s, result); }
+      if (result.ok) applyPdfSnapshot(s, result);
+      if (result.code === 'WRITE_OUTCOME_UNKNOWN') {
+        diary(s, { case_id: s.caseId, diary_id: s.diaryId, diary_status: s.diaryStatus });
+        refreshContext(s);
+      }
       put('diary-result', (event.operation || type) + ' · ' + (result.code || (result.ok ? 'completed' : 'failed')));
       break;
     }
@@ -766,6 +990,7 @@ function receive(s, event) {
 }
 
 function release(s) {
+  s.evidenceOperation?.abort();
   clearApplicationEntry();
   s.abort.abort();
   s.uploadAbort?.abort();
@@ -806,6 +1031,11 @@ function connect(id = el('conversation').value.trim()) {
   el('transcript').replaceChildren();
   el('cases').replaceChildren();
   diary(s, {});
+  el('evidence-files').value = '';
+  el('evidence-list').replaceChildren();
+  put('evidence-case', '—');
+  put('evidence-count', '—');
+  put('evidence-status', 'Ask the assistant to upload evidence for a case.');
   showOcr(s, 'Waiting for an FIR');
   controls();
   audio(s).catch(() => { if (session === s && !s.ending) audioError('Browser audio could not initialize.'); });

@@ -34,6 +34,20 @@ class UploadFailed(Control):
     type: Literal["upload_failed"]
     reason: Literal["unsupported_file", "upload_error", "cancelled"]
 
+EvidenceRequestId = Annotated[str, Field(pattern=r"^[0-9a-fA-F-]{36}$")]
+
+
+class EvidenceCompleted(Control):
+    type: Literal["evidence.upload.completed"]
+    request_id: EvidenceRequestId
+    evidence_ids: Annotated[list[Annotated[str, Field(min_length=1, max_length=128)]], Field(min_length=1, max_length=10)]
+
+
+class EvidenceFailed(Control):
+    type: Literal["evidence.upload.failed"]
+    request_id: EvidenceRequestId
+    reason: Literal["cancelled", "upload_error", "outcome_unknown"]
+
 
 class ApplicationProvided(Control):
     type: Literal["fir.application.provide"]
@@ -49,6 +63,6 @@ class Metric(Control):
 
 ApplicationEvent = TypeAdapter(ApplicationProvided)
 ClientEvent = TypeAdapter(Annotated[
-    Start | Simple | Confirmation | UploadCompleted | UploadFailed | ApplicationProvided | Metric,
+    Start | Simple | Confirmation | UploadCompleted | UploadFailed | EvidenceCompleted | EvidenceFailed | ApplicationProvided | Metric,
     Field(discriminator="type"),
 ])

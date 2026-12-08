@@ -1,6 +1,10 @@
 ﻿"""Exercise the dashboard through the real voice and history routes."""
 
 import asyncio
+import json
+from pathlib import Path
+import shutil
+import subprocess
 from threading import Event
 
 import httpx
@@ -11,6 +15,7 @@ from google.genai import types
 from starlette.websockets import WebSocketDisconnect
 
 from backend.voice import dashboard, routes, workflow
+from backend.voice.diary_result import url_hash
 from backend.voice.settings import get_settings
 from tests.test_chat_history import hc, mongo, users
 from tests.voice.test_voice_routes import FakeLive, receive_until, voice
@@ -18,6 +23,56 @@ from tests.voice.test_voice_routes import FakeLive, receive_until, voice
 BASE = "/voice-test"
 ORIGIN = "http://127.0.0.1:8020"
 DOCUMENT = "a55ce045-74b6-4da2-b60d-c90ef25ed730"
+
+
+def test_context_revalidates_saved_diary_and_pdf_version(browser, mongo, monkeypatch):
+    client, _ = browser
+    owner = str(client.users["alice"])
+    case = str(mongo.cases.insert_one({"createdById": owner}).inserted_id)
+    diary_id = str(ObjectId())
+    user = dashboard.auth.AuthenticatedUser(owner)
+    from backend.voice.transcript_service import open_conversation
+
+    conversation = open_conversation(user, None)
+    mongo.conversations.update_one({"_id": conversation["_id"]}, {"$set": {"voice_workflow": {
+        "case_id": case, "diary_id": diary_id, "latest_diary_url": "https://example.invalid/stale.pdf",
+        "case_pdf_url": "https://example.invalid/stale-case.pdf",
+        "pdf_status": "current", "diary_status": "OPEN", "pdf_revision": 3,
+    }}})
+    current = "https://Example.invalid/Diary%2fV2.pdf"
+    exact = {"case_id": case, "diary_id": diary_id, "status": "LOCKED", "pdf_status": "current", "download_url": current}
+    cumulative = "https://Example.invalid/Complete%2fV9.pdf?sig=A%2fB"
+    case_pdf = {"case_pdf_url": cumulative, "case_pdf_status": "current"}
+    calls = []
+
+    async def read(base, path, token):
+        calls.append((path, token))
+        return {"case_id": case, **case_pdf, "diaries": [exact, {"case_id": case, "diary_id": str(ObjectId()),
+                                                     "pdf_status": "current", "pdf_url": "https://example.invalid/other.pdf"}]}
+
+    monkeypatch.setattr(dashboard.api_client, "read", read)
+    path = BASE + "/context/" + str(conversation["_id"])
+    assert client.get(path, headers=client.bob).status_code == 404
+    assert not calls
+    restored = client.get(path, headers=client.alice).json()
+    assert calls == [(f"/python/api/case/{case}/diaries", client.alice["Authorization"].split()[-1])]
+    assert restored["diary_id"] == diary_id and restored["diary_status"] == "LOCKED"
+    assert restored["latest_diary_url"] == current and restored["pdf_url_hash"] == url_hash(current)
+    assert restored["diary_pdf_url"] == current and restored["case_pdf_url"] == cumulative
+    assert restored["pdf_revision"] == 3
+    if node := shutil.which("node"):
+        subprocess.run(
+            [node, str(Path(__file__).with_name("dashboard_review.cjs")), "--pdf-snapshot"],
+            input=json.dumps({"snapshot": restored, "case_pdf_url": case_pdf["case_pdf_url"],
+                              "diary_pdf_url": exact["download_url"]}),
+            text=True, check=True, timeout=10,
+        )
+    case_pdf.update(case_pdf_url=None, case_pdf_status="outdated")
+    restored = client.get(path, headers=client.alice).json()
+    assert restored["case_pdf_url"] is None and restored["diary_pdf_url"] == current
+    exact["pdf_status"] = "outdated"
+    restored = client.get(path, headers=client.alice).json()
+    assert restored["pdf_status"] == "outdated" and restored["latest_diary_url"] is None
 
 
 @pytest.fixture
@@ -225,7 +280,9 @@ def test_diary_confirmation_contract(browser, mongo, monkeypatch, server_writes,
 
     async def read(base, path, token, params=None):
         assert path == f"/python/api/case/{case}/diaries"
-        return {"diaries": [{"diary_id": diary, "is_locked": False}]}
+        return {"case_id": case, "diaries": [{"diary_id": diary, "is_locked": bool(submitted),
+                                             "diary_pdf_url": "https://example.test/test.pdf" if submitted else None}],
+                "case_pdf_url": "https://Example.test/Complete%2fLocked.pdf" if submitted else None}
 
     async def write(method, base, path, token, *, body, timeout):
         assert method == "POST" and path == f"/python/api/diary/{diary}/lock"
@@ -255,7 +312,10 @@ def test_diary_confirmation_contract(browser, mongo, monkeypatch, server_writes,
         assert result["ok"] is executed
         assert submitted == ([{"conversation_id": cid}] if executed else [])
         if executed:
-            assert receive_until(socket, "diary_locked")["diary_pdf_url"] == "https://example.test/test.pdf"
+            event = receive_until(socket, "diary_locked")
+            assert event["diary_pdf_url"] == result["diary_pdf_url"] == "https://example.test/test.pdf"
+            assert event["case_pdf_url"] == result["case_pdf_url"] == "https://Example.test/Complete%2fLocked.pdf"
+            assert event["pdf_url_hash"] == result["pdf_url_hash"] == url_hash(event["diary_pdf_url"])
         else:
             assert result["code"] == "CONFIRMATION_CANCELLED"
         socket.send_json({"type": "session.end"})

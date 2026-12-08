@@ -31,6 +31,7 @@ from backend.history_context import (
     update_summary,
 )
 from backend.history_schema import TimelineEvent
+from backend.history_pdf import pdf_fields, pdf_reference
 from backend.history_view import HistoryView
 from backend.history_repo import (
     DuplicateKeyError,
@@ -157,11 +158,13 @@ def get_conversation(user: AuthenticatedUser, conversation_id: str) -> dict[str,
         return _conversation_public(repo, user, _owned_conversation(repo, user, conversation_id))
 
 
-def conversation_turns(user: AuthenticatedUser, conversation_id: str, base_url: str) -> dict[str, Any]:
+def conversation_turns(
+    user: AuthenticatedUser, conversation_id: str, base_url: str, *, original_pdfs: bool = False,
+) -> dict[str, Any]:
     with db_errors():
         repo = _repo()
         doc = _owned_conversation(repo, user, conversation_id)
-        return HistoryView(repo, user.user_id, base_url).detail(doc)
+        return HistoryView(repo, user.user_id, base_url).detail(doc, original_pdfs=original_pdfs)
 
 
 def list_messages(
@@ -179,6 +182,11 @@ def list_messages(
             {**message_public(doc), "data": view.message_data(conversation.get("case_id"), doc)}
             for doc in docs
         ]
+        references = [pdf_reference(message) for message in messages]
+        originals = pdf_fields(user.user_id, conversation["_id"], references)
+        for message, reference in zip(messages, references):
+            if reference:
+                message["data"].update(originals[reference])
     return {"messages": messages, "next_cursor": next_cursor, "has_more": has_more}
 
 

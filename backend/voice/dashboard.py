@@ -11,17 +11,19 @@ from bson import ObjectId
 from fastapi import APIRouter, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.requests import ClientDisconnect
+from starlette.datastructures import UploadFile
 
 from backend import auth
 from backend.config import get_settings as chatbot_settings
 from backend.resource_access import authorize_references
 from backend.service import APIError
-from backend.voice import transcript_service
+from backend.voice import api_client, evidence, transcript_service, workflow_store
+from backend.voice.diary_result import diary_context, diary_records, exact_diary, normalize_diary
 from backend.voice.real_tools import canonical_uuid
 from backend.voice.ocr_result import metadata_fields, ocr_text, ocr_text_ready
 from backend.voice.routes import STATIC, race, voice_session
 from backend.voice.settings import get_settings
-from backend.voice.workflow import document_diagnostics, pdf_url
+from backend.voice.workflow import document_diagnostics
 
 router = APIRouter(prefix="/voice-test", include_in_schema=False)
 CACHE = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
@@ -226,9 +228,9 @@ async def history(request: Request, conversation_id: str | None = None, cursor: 
 
 @router.get("/context/{conversation_id}")
 async def context(request: Request, conversation_id: str):
-    _, conversation = await owned(request, conversation_id)
+    token, conversation = await owned(request, conversation_id)
     saved = conversation.get("voice_workflow") or {}
-    case_id = saved.get("case_id")
+    case_id = saved.get("case_id") or conversation.get("case_id")
     if case_id:
         try:
             case_id = await run_sync(authorize_references, conversation["user_id"], case_id)
@@ -236,12 +238,114 @@ async def context(request: Request, conversation_id: str):
             if exc.status_code != 404:
                 raise
             case_id = None
+    diary_id = saved.get("diary_id") if case_id else None
+    listing = {}
+    if case_id:
+        try:
+            listing = await api_client.read(get_settings().diary_api_base_url,
+                                            f"/python/api/case/{case_id}/diaries", token)
+        except (APIError, TimeoutError, httpx.HTTPError, ValueError):
+            listing = {}
+    if ObjectId.is_valid(diary_id):
+        row = exact_diary(listing, case_id, diary_id)
+    else:
+        diaries = diary_records(listing, case_id)
+        row = diaries[-1] if diaries else None
+        diary_id = row["diary_id"] if row else None
+    snapshot = normalize_diary(row or {}, case_id, diary_id, listing=listing)
+    snapshot["pdf_revision"] = saved.get("pdf_revision")
+    evidence_state = evidence.active_request(conversation)
+    if evidence_state:
+        try:
+            await run_sync(authorize_references, conversation["user_id"], evidence_state["case_id"])
+        except APIError as exc:
+            if exc.status_code != 404:
+                raise
+            evidence_state = {}
     return JSONResponse({
         "document_id": saved.get("document_id"), "ocr_status": saved.get("ocr_status"),
-        "case_id": case_id, "diary_id": saved.get("diary_id") if case_id else None,
-        "latest_diary_url": pdf_url(saved.get("latest_diary_url")) if case_id else None,
-        "diary_status": saved.get("diary_status") if case_id else None,
+        "evidence_upload": evidence.public_state(evidence_state),
+        **diary_context(snapshot),
     }, headers=CACHE)
+
+
+@router.get("/evidence/{conversation_id}/{case_id}")
+async def evidence_list(request: Request, conversation_id: str, case_id: str):
+    token, conversation = await owned(request, conversation_id)
+    await run_sync(authorize_references, conversation["user_id"], case_id)
+    items = await evidence.case_evidence(get_settings(), token, case_id)
+    return JSONResponse({"case_id": case_id, "count": len(items),
+                         "evidence": [evidence.evidence_reference(item, links=True) for item in items]}, headers=CACHE)
+
+
+@router.post("/evidence/{conversation_id}/{case_id}/{request_id}")
+async def evidence_upload(request: Request, conversation_id: str, case_id: str, request_id: str):
+    token, conversation = await owned(request, conversation_id, write=True)
+    settings = get_settings()
+    if not settings.workflow_writes_enabled:
+        raise APIError(403, "write_disabled", "Evidence writes are disabled.")
+    user = auth.AuthenticatedUser(conversation["user_id"])
+    await run_sync(authorize_references, user.user_id, case_id)
+    state = evidence.active_request(conversation)
+    if (state.get("request_id") != request_id or state["case_id"] != case_id
+            or evidence.public_state(state)["status"] != "pending"):
+        raise APIError(409, "evidence_request_invalid", "Open an active evidence upload for this case.")
+    limit = 100 * 1024 * 1024
+    remaining = limit + 64 * 1024
+
+    async def receive():
+        nonlocal remaining
+        frame = await request.receive()
+        remaining -= len(frame.get("body", b""))
+        if remaining < 0:
+            raise APIError(413, "file_too_large", "Evidence batch exceeds 100 MiB.")
+        return frame
+
+    limited = Request(request.scope, receive)
+    async with limited.form(max_files=10, max_fields=12, max_part_size=8192) as form:
+        files = form.getlist("files")
+        categories = form.getlist("evidence_category")
+        description = form.getlist("description")
+        if (not 1 <= len(files) <= 10 or len(categories) != len(files)
+                or any(category not in evidence.CATEGORY_VALUES for category in categories)
+                or len(description) > 1 or any(not isinstance(value, str) or len(value) > 2000 for value in description)
+                or any(not isinstance(item, UploadFile) or not item.filename for item in files)):
+            raise APIError(422, "invalid_evidence", "Supply evidence files and one matching category per file.")
+        if any((item.size or 0) > 50 * 1024 * 1024 for item in files) or sum(item.size or 0 for item in files) > limit:
+            raise APIError(413, "file_too_large", "Evidence exceeds the Diary service upload limits.")
+        # Recheck the request after reading the body. Claim once before forwarding.
+        _, current = await owned(request, conversation_id, write=True)
+        current_state = evidence.active_request(current)
+        if current_state.get("request_id") != request_id or evidence.public_state(current_state)["status"] != "pending":
+            raise APIError(409, "evidence_request_invalid", "The evidence upload is no longer pending.")
+        attempt, _ = await run_sync(workflow_store.claim, user, conversation_id, f"evidence/{request_id}")
+        if not attempt:
+            raise APIError(409, "evidence_already_submitted", "This request was already submitted. Check evidence status.")
+        response = await upstream(
+            "POST", settings.diary_api_base_url, f"/python/api/{case_id}/evidence/upload", token=token,
+            timeout=settings.diary_request_timeout,
+            data={"conversation_id": conversation_id, "evidence_category": categories,
+                  "description": description[0] if description else ""},
+            files=[("files", (item.filename, item.file, item.content_type)) for item in files],
+        )
+        try:
+            result = response.json()
+        except ValueError:
+            result = {}
+        if isinstance(result, dict) and result.get("case_id") == case_id and result.get("conversation_id") == conversation_id:
+            rows = result.get("evidence")
+            if isinstance(rows, list) and len(rows) == len(files) and all(
+                isinstance(row, dict) and isinstance(row.get("evidenceId"), str)
+                and 0 < len(row["evidenceId"]) <= 128 for row in rows
+            ):
+                ids = [row["evidenceId"] for row in rows]
+                if len(ids) == len(set(ids)):
+                    await run_sync(lambda: evidence.update_request(
+                        user, conversation_id, request_id, ("pending", "unverified"), receipt_ids=ids,
+                    ))
+            return JSONResponse(result, status_code=response.status_code, headers=CACHE)
+        return JSONResponse({"code": "evidence_upload_rejected", "message": "The Diary service did not confirm the upload."},
+                            status_code=response.status_code if response.is_error else 502, headers=CACHE)
 
 
 @router.post("/ocr/{conversation_id}")

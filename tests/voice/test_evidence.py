@@ -1,0 +1,163 @@
+﻿"""Evidence receipts, multipart forwarding, ownership and separated upload state."""
+
+import asyncio
+
+import httpx
+import pytest
+from bson import ObjectId
+from google.genai import types
+
+from backend.history_repo import utcnow
+from backend.voice import dashboard, routes, workflow
+from backend.voice.settings import get_settings
+from tests.test_chat_history import hc, mongo, users
+from tests.voice.test_dashboard import BASE, ORIGIN, browser, initialize
+from tests.voice.test_voice_routes import FakeLive, receive_until, voice
+
+LIVE = "ws://127.0.0.1:8020" + BASE + "/live"
+
+
+@pytest.mark.parametrize("variant", ["image", "pdf", "multi", "cancel", "failure", "old_receipt", "case_pdf_failed"])
+def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monkeypatch, variant):
+    client, _ = browser
+    monkeypatch.setenv("VOICE_ENABLE_REAL_READ_TOOLS", "true")
+    monkeypatch.setenv("VOICE_ENABLE_WORKFLOW_WRITES", "true")
+    get_settings.cache_clear()
+    owner = str(client.users["alice"])
+    case = str(mongo.cases.insert_one({"createdById": owner}).inserted_id)
+    diary_id = str(ObjectId())
+    cid = None
+    references = []
+    posts = []
+    cues = []
+    requested = False
+
+    class Provider(FakeLive):
+        async def receive(self, connection):
+            nonlocal requested
+            if not requested:
+                requested = True
+                yield types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[
+                    types.FunctionCall(id="evidence-request", name="request_evidence_upload", args={"case_id": case}),
+                ]))
+            await asyncio.Future()
+
+        async def send_tools(self, connection, results):
+            pass
+
+        async def send_control(self, connection, kind, value):
+            cues.append(value)
+
+    cumulative = "https://Example.test/Complete%2fEvidence.pdf"
+    async def read(base, path, token, params=None):
+        assert token == client.alice["Authorization"].split()[-1]
+        if path == f"/python/api/case/{case}/diaries":
+            return {"case_id": case,
+                    "case_pdf_url": cumulative if posts and variant != "case_pdf_failed" else None,
+                    "case_pdf_status": "failed" if posts and variant == "case_pdf_failed" else "current",
+                    "diaries": [{"case_id": case, "diary_id": diary_id, "is_locked": False,
+                                                   "pdf_url": "https://example.test/diary.pdf", "pdf_status": "current"}]}
+        assert path == f"/python/api/case/{case}/evidence"
+        return {"case_id": case, "evidence": references, "count": len(references)}
+
+    parts = [("photo.png", b"image evidence", "image/png", "PHOTOGRAPH")]
+    if variant == "pdf":
+        parts = [("report.pdf", b"%PDF evidence", "application/pdf", "PDF_REPORT")]
+    if variant == "multi":
+        parts += [("report.pdf", b"%PDF evidence", "application/pdf", "PDF_REPORT")]
+
+    async def forward(method, base, path, *, token, timeout, data, files):
+        assert method == "POST" and path == f"/python/api/{case}/evidence/upload"
+        assert token == client.alice["Authorization"].split()[-1]
+        assert data["conversation_id"] == cid and data["description"] == "Exhibit"
+        assert data["evidence_category"] == [part[3] for part in parts]
+        assert [(field, name, file.read(), mime) for field, (name, file, mime) in files] == [
+            ("files", name, contents, mime) for name, contents, mime, _ in parts
+        ]
+        posts.append(path)
+        references.extend({"caseId": case, "evidenceId": f"Evidence/{index}", "diaryId": diary_id,
+                           "uploadedById": owner, "originalFilename": part[0], "evidenceCategory": part[3],
+                           "url": "https://example.test/private?signature=fixture"} for index, part in enumerate(parts))
+        mongo.messages.insert_one({
+            "conversation_id": ObjectId(cid), "user_id": owner, "type": "evidence_added", "role": "assistant",
+            "source": "case_diary", "status": "completed", "content": "Evidence recorded.",
+            "references": {"case_id": case, "diary_id": diary_id},
+            "data": {"evidence": [{"evidence_id": item["evidenceId"]} for item in references],
+                     "pdf_status": "failed" if variant == "case_pdf_failed" else "current"},
+            "sequence_number": 0 if variant == "old_receipt" else 2, "created_at": utcnow(), "updated_at": utcnow(),
+        })
+        failed = variant == "case_pdf_failed"
+        return httpx.Response(502 if failed else 200, json={
+            "success": not failed, "case_id": case, "conversation_id": cid, "diary_id": diary_id,
+            "evidence": references, "pdf_status": "failed" if failed else "current",
+        })
+
+    monkeypatch.setattr(routes, "GeminiLiveService", Provider)
+    monkeypatch.setattr(workflow.api_client, "read", read)
+    monkeypatch.setattr(dashboard, "upstream", forward)
+    with client.websocket_connect(LIVE, headers={"Origin": ORIGIN}) as socket:
+        initialize(socket, client.alice["Authorization"], writes=True)
+        cid = receive_until(socket, "session.started")["conversation_id"]
+        event = receive_until(socket, "upload_required")
+        assert event["upload_kind"] == "evidence" and event["file_field"] == "files"
+        assert event["category_field"] == "evidence_category" and event["conversation_id"] == cid
+        req = event["request_id"]
+        if variant in ("cancel", "failure"):
+            socket.send_json({"type": "evidence.upload.failed", "request_id": req,
+                              "reason": "cancelled" if variant == "cancel" else "upload_error"})
+            outcome = receive_until(socket, "evidence.upload.status")
+            assert outcome["status"] == ("cancelled" if variant == "cancel" else "failed")
+            assert not outcome["verified"] and not posts
+        else:
+            # Evidence can be uploaded with no classified FIR. Preserve a separately selected document.
+            selected = "a55ce045-74b6-4da2-b60d-c90ef25ed730"
+            mongo.conversations.update_one({"_id": ObjectId(cid)}, {"$set": {
+                "voice_workflow.document_id": selected, "voice_workflow.ocr_status": "READY",
+            }})
+            uri = f"{BASE}/evidence/{cid}/{case}/{req}"
+            submission = {"files": [("files", (name, content, mime)) for name, content, mime, _ in parts],
+                          "data": {"evidence_category": [part[3] for part in parts], "description": "Exhibit",
+                                   "conversation_id": str(ObjectId())}}
+            assert client.post(uri, headers={**client.bob, "Origin": ORIGIN}, **submission).status_code == 404
+            result = client.post(uri, headers={**client.alice, "Origin": ORIGIN}, **submission)
+            assert result.status_code == (502 if variant == "case_pdf_failed" else 200), result.text
+            assert client.post(uri, headers={**client.alice, "Origin": ORIGIN}, **submission).status_code == 409
+            assert len(posts) == 1
+            ids = [row["evidenceId"] for row in result.json()["evidence"]]
+            socket.send_json({"type": "evidence.upload.completed", "request_id": req, "evidence_ids": ids})
+            outcome = receive_until(socket, "evidence.upload.status")
+            assert outcome["verified"] is (variant != "old_receipt")
+            if outcome["verified"]:
+                assert outcome["count"] == len(parts) and outcome["evidence_ids"] == ids
+                assert outcome["categories"] == sorted({part[3] for part in parts})
+                assert outcome["case_pdf_url"] == (None if variant == "case_pdf_failed" else cumulative)
+                assert outcome["diary"]["diary_id"] == diary_id
+                assert outcome["diary_pdf_url"] == "https://example.test/diary.pdf"
+                socket.send_json({"type": "evidence.upload.completed", "request_id": req, "evidence_ids": ids})
+                assert receive_until(socket, "evidence.upload.status")["verified"]
+            context = mongo.conversations.find_one({"_id": ObjectId(cid)})["voice_workflow"]
+            assert context["document_id"] == selected
+            path = f"{BASE}/evidence/{cid}/{case}"
+            assert client.get(path, headers=client.bob).status_code == 404
+            assert client.get(path, headers=client.alice).json()["count"] == len(parts)
+        socket.send_json({"type": "session.end"})
+        while socket.receive()["type"] != "websocket.close":
+            pass
+
+    context = client.get(f"{BASE}/context/{cid}", headers=client.alice).json()
+    assert context["evidence_upload"]["request_id"] == req
+    assert context["evidence_upload"]["status"] == outcome["status"]
+    assert any("evidence.upload.status" in cue for cue in cues)
+    assert all(cumulative not in cue for cue in cues)
+    if outcome["verified"]:
+        assert context["case_pdf_url"] == outcome["case_pdf_url"]
+        assert context["diary_pdf_url"] == outcome["diary_pdf_url"]
+    with client.websocket_connect(LIVE, headers={"Origin": ORIGIN}) as socket:
+        initialize(socket, client.alice["Authorization"], writes=True, conversation_id=cid)
+        assert receive_until(socket, "session.started")["conversation_id"] == cid
+        restored = receive_until(socket, "evidence.upload.status")
+        assert restored["request_id"] == req and restored["status"] == outcome["status"]
+        socket.send_json({"type": "session.end"})
+    if posts:
+        history = client.get(f"/python/chat/conversations/{cid}/messages?format=raw", headers=client.alice)
+        assert any(message["type"] == "evidence_added" for message in history.json()["data"]["messages"])

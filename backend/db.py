@@ -61,6 +61,10 @@ def get_db() -> Database:
     return get_client()[get_settings().mongodb_db_name]
 
 
+def get_ocr_db() -> Database:
+    return _db_override if _db_override is not None else get_client()["Igwa"]
+
+
 def close_client() -> None:
     global _client
     with _lock:

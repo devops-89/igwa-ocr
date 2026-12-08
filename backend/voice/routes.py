@@ -18,13 +18,17 @@ from backend.config import ENV_FILE
 from backend.config import get_settings as chatbot_settings
 from backend.service import APIError
 from backend.voice import transcript_service
+from backend.voice.diary_result import url_hash, without_pdf_urls
 from backend.voice.real_tools import READ_TOOLS, RealReads
 from backend.voice.rate_limit import ConnectionLimits, TokenBucket
 from google.genai import types
 from pydantic import ValidationError
 
 from backend.voice.settings import ROOT, Settings, get_settings
-from backend.voice.schemas import ApplicationEvent, ApplicationProvided, ClientEvent, Confirmation, Metric, Start, UploadCompleted, UploadFailed
+from backend.voice.schemas import (
+    ApplicationEvent, ApplicationProvided, ClientEvent, Confirmation, EvidenceCompleted, EvidenceFailed,
+    Metric, Start, UploadCompleted, UploadFailed,
+)
 from backend.voice.audio_service import drop_audio, provider_pcm, valid_input
 from backend.voice.gemini_live import GeminiLiveService, NETWORK_ERRORS, provider_error
 from backend.voice.session_manager import SessionManager, VoiceSession
@@ -263,12 +267,12 @@ class Bridge:
                 self.emit("error", code="FIR_UPLOAD_DISABLED", message="FIR workflow tools are disabled.",
                           retryable=False)
             elif self.orchestrator and (
-                isinstance(control, (Confirmation, ApplicationProvided, UploadCompleted, UploadFailed))
+                isinstance(control, (Confirmation, ApplicationProvided, EvidenceCompleted, EvidenceFailed, UploadCompleted, UploadFailed))
                 or control.type == "fir.upload.request"
             ):
                 self.session.activity = monotonic()
                 try:
-                    queue = self.workflow_controls if isinstance(control, (Confirmation, ApplicationProvided)) else self.upload_controls
+                    queue = self.upload_controls if isinstance(control, (UploadCompleted, UploadFailed)) or control.type == "fir.upload.request" else self.workflow_controls
                     queue.put_nowait(control)
                 except asyncio.QueueFull:
                     self.emit("error", code="WORKFLOW_BUSY", message="The voice workflow is busy.", retryable=True)
@@ -285,6 +289,19 @@ class Bridge:
         while True:
             control = await self.workflow_controls.get()
             try:
+                if isinstance(control, (EvidenceCompleted, EvidenceFailed)):
+                    try:
+                        result = await self.orchestrator.evidence_control(control)
+                    except APIError as exc:
+                        result = {"ok": False, "status": "unverified", "verified": False,
+                                  "code": exc.detail["code"].upper()}
+                    except Exception as exc:
+                        log("evidence_verification_failed", self.session.session_id,
+                            request_id=self.request_id, error_type=type(exc).__name__)
+                        result = {"ok": False, "status": "unverified", "verified": False,
+                                  "code": "EVIDENCE_VERIFICATION_UNAVAILABLE"}
+                    self.orchestrator.notice("evidence.upload.status", **{"request_id": control.request_id, **result})
+                    continue
                 if isinstance(control, ApplicationProvided):
                     result = await self.orchestrator.provide_application(control.document_id, control.text)
                     self.emit("fir.application.result", **result)
@@ -363,7 +380,7 @@ class Bridge:
 
     def cue(self, payload: dict) -> None:
         self.session.activity = monotonic()
-        text = "IGWA application event: " + json.dumps(payload)
+        text = "IGWA application event: " + json.dumps(without_pdf_urls(payload))
         if payload["event"] in ("ocr_completed", "ocr_upload_outcome"):
             log("fir_upload_finished", self.session.session_id, request_id=self.request_id,
                 status=payload.get("status", payload.get("code")), ready=payload["ready"])
@@ -382,6 +399,12 @@ class Bridge:
                     self.sent += 1
                 else:
                     await self.ws.send_json(payload)
+                    result = payload.get("result") or payload
+                    diary = result.get("diary") or result
+                    if diary.get("pdf_url_hash"):
+                        log("diary_pdf_websocket_sent", self.session.session_id, request_id=self.request_id,
+                            diary_id=diary.get("diary_id"), event_type=payload["type"],
+                            websocket_hash=url_hash(diary.get("diary_pdf_url")))
 
     async def watch_timeouts(self) -> None:
         while True:
@@ -436,6 +459,8 @@ class Bridge:
                                   workflow_writes=self.settings.workflow_writes_enabled,
                                   workflow_writes_configured=get_settings().workflow_writes_enabled)
                         self.workflow()
+                        if self.orchestrator:
+                            self.orchestrator.restore_evidence_events()
                         self.initialized.set()
                         log("voice_initialization", self.session.session_id, request_id=self.request_id,
                             stage="session_ready", outcome="ok", elapsed_ms=round((monotonic() - start) * 1000))
@@ -516,7 +541,17 @@ class Bridge:
                     self.emit("tool_started", tool=tool)
                 result = await self.executor.execute(call.id, call.name or "", call.args or {})
                 if self.orchestrator:
+                    if self.session.case_id != self.orchestrator.context.get("case_id"):
+                        try:
+                            await self.orchestrator.sync_case_selection()
+                        except APIError as exc:
+                            if result["ok"]:
+                                result = {"ok": False, "code": exc.detail["code"].upper()}
                     fields = {"document_id": result["document_id"]} if result.get("code") == "FIR_APPLICATION_REQUIRED" else {}
+                    if (tool in ("select_case", "get_latest_diary") and
+                            (result["ok"] or "pdf_revision" in result)) or (
+                            tool == "get_case_diaries" and "case_pdf_url" in result):
+                        fields["result"] = result
                     self.emit("tool_completed", tool=tool, ok=result["ok"], code=result.get("code"), **fields)
                     if call.name not in WORKFLOW_TOOLS and result.get("code") == "CASE_AMBIGUOUS":
                         self.emit("case_selection_required", cases=result.get("cases", []))
@@ -524,7 +559,7 @@ class Bridge:
                     pending = self.session.pending
                     self.emit("workflow.confirmation", **{k: v for k, v in pending.items() if k != "expires"})
                 if call.id not in cancelled:
-                    responses.append(types.FunctionResponse(id=call.id, name=call.name, response=result))
+                    responses.append(types.FunctionResponse(id=call.id, name=call.name, response=without_pdf_urls(result)))
             if responses:
                 results.put_nowait(responses)
 
