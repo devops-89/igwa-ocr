@@ -64,7 +64,10 @@ async def upload_document(
     # is an invalid identifier, so distinguish it from the missing field.
     if conversation_id is None and "conversation_id" in form:
         conversation_id = ""
-    return await service.process_upload(file, background_tasks, user_id=user_id, conversation_id=conversation_id)
+    return await service.process_upload(
+        file, background_tasks, user_id=user_id, conversation_id=conversation_id,
+        original_uploads=getattr(request.app.state, "original_uploads", None),
+    )
 
 @router.get(
     "/{job_id}/metadata",

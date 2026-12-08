@@ -12,7 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 from config.settings import Settings, get_settings
 from services.ocr import gemini_client, gemini_key_manager, groq_client, history, storage, utils
-from services.ocr.original_spool import schedule_original
+from services.ocr.original_upload import OriginalUploads
 from services.ocr.application import attach_application, build_marked_text
 from services.ocr.gemini_client import GeminiMetadataError, GeminiOCRError, Payload
 from services.ocr.groq_client import GroqMetadataError, GroqOCRError
@@ -254,18 +254,14 @@ async def process_ocr(files: UploadFile | list[UploadFile]) -> OCRResultResponse
 
 
 async def _process_validated_document(
-    data: Payload, mime_type: str, names: list[str], settings: Settings, *, user_id: str | None = None,
+    data: Payload, mime_type: str, names: list[str], settings: Settings, *, document_id: str | None = None,
 ) -> OCRResultResponse:
     filename = ", ".join(names)
 
-    document_id = str(uuid.uuid4())
+    document_id = document_id or str(uuid.uuid4())
     gemini_key_manager.request_id_var.set(document_id)  # correlates every [OCR] log line of this request
     started = time.perf_counter()
     logger.info("OCR upload received: document_id=%s files=%d filename=%s", document_id, len(names), filename)
-
-    if (user_id is not None and settings.ocr_original_spool_dir
-            and mime_type == "application/pdf" and isinstance(data, bytes)):
-        schedule_original(settings, document_id, user_id, filename, data)
 
     ocr_data, ocr_model, ocr_provider, metadata = await _run_ocr(data, mime_type, document_id, settings)
 
@@ -302,7 +298,7 @@ async def _process_validated_document(
 
 async def process_upload(
     files: UploadFile | list[UploadFile], background_tasks: BackgroundTasks, *,
-    user_id: str, conversation_id: str | None = None,
+    user_id: str, conversation_id: str | None = None, original_uploads: OriginalUploads | None = None,
 ) -> OCRUploadResponse:
     """Run OCR, store the job, schedule metadata extraction if needed and return immediately."""
     request_started = time.perf_counter()
@@ -313,9 +309,21 @@ async def process_upload(
     except PyMongoError as exc:
         logger.error("OCR conversation lookup failed: %s", type(exc).__name__)
         raise HTTPException(503, "Conversation history is unavailable.") from None
+    document_id = str(uuid.uuid4())
+    original_file = committed = None
+    data, mime_type, names = document
+    if (original_uploads is not None and settings.blob_read_write_token.get_secret_value().strip()
+            and mime_type == "application/pdf" and isinstance(data, bytes)):
+        try:
+            original_file, committed = original_uploads.offer(settings, document_id, user_id, names[0], data)
+        except Exception as exc:
+            logger.warning("event=ocr_original_schedule_failed document_id=%s error=%s",
+                           document_id, type(exc).__name__)
+    persisted = False
     try:
-        record = await _process_validated_document(*document, settings, user_id=user_id)
-        response = await _persist_upload(record, conversation)
+        record = await _process_validated_document(*document, settings, document_id=document_id)
+        response = await _persist_upload(record, conversation, original_file=original_file)
+        persisted = True
     except HTTPException as exc:
         if not conversation.new and exc.status_code in {413, 502, 503}:
             raise HTTPException(exc.status_code, exc.detail, headers={
@@ -323,6 +331,9 @@ async def process_upload(
                 "Access-Control-Expose-Headers": "X-Conversation-ID",
             }) from None
         raise
+    finally:
+        if committed is not None:
+            committed.set_result(persisted)
     if record.metadata_status == MetadataStatus.PENDING:
         background_tasks.add_task(
             process_metadata_background, record.document_id, record.ocr_data.full_text,
@@ -333,7 +344,9 @@ async def process_upload(
     return response
 
 
-async def _persist_upload(record: OCRResultResponse, conversation: history.Conversation) -> OCRUploadResponse:
+async def _persist_upload(
+    record: OCRResultResponse, conversation: history.Conversation, *, original_file: dict | None = None,
+) -> OCRUploadResponse:
     job_id = record.document_id
     if record.metadata_status == MetadataStatus.COMPLETED:
         logger.info("job=%s Metadata returned with the OCR (single request)", job_id)
@@ -348,7 +361,10 @@ async def _persist_upload(record: OCRResultResponse, conversation: history.Conve
         **record.model_dump(exclude={"success", "created_at", "updated_at", "conversation_id"}),
     )
     try:
-        await run_in_threadpool(history.persist_upload, conversation, response, record.created_at, record.updated_at)
+        await run_in_threadpool(
+            history.persist_upload, conversation, response, record.created_at, record.updated_at,
+            original_file=original_file,
+        )
     except DocumentTooLarge:
         raise HTTPException(status_code=413, detail="OCR result exceeds MongoDB's document size limit") from None
     except PyMongoError as exc:

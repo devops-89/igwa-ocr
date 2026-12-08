@@ -1,4 +1,5 @@
 import logging
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -8,6 +9,7 @@ from fastapi.responses import JSONResponse
 from config.settings import get_settings
 from services.ocr import gemini_key_manager
 from services.ocr.auth import trusted_origins
+from services.ocr.original_upload import OriginalUploads
 from services.ocr.routes import router as ocr_router
 
 logging.basicConfig(
@@ -17,7 +19,17 @@ logger = logging.getLogger(__name__)
 
 settings = get_settings()
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.original_uploads = OriginalUploads()
+    try:
+        yield
+    finally:
+        await app.state.original_uploads.shutdown()
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title=f"{settings.app_name} OCR API",
     description="IGWA OCR service: upload a PDF/image, OCR it with Gemini Flash, "
     "save the result in MongoDB and fetch it by document_id.",

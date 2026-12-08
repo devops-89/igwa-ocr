@@ -82,6 +82,6 @@ def _no_real_providers(monkeypatch):
         raise groq_client.GroqOCRError("real Groq calls are blocked in tests")
 
     monkeypatch.setattr(groq_client, "_get_client", blocked)
-    monkeypatch.setattr(get_settings(), "ocr_original_spool_dir", "")
+    monkeypatch.setattr(get_settings(), "blob_read_write_token", SecretStr(""))
     monkeypatch.setattr(get_settings(), "gemini_fallback_model", "")
     monkeypatch.setattr(gemini_key_manager, "_manager", gemini_key_manager.GeminiKeyManager([]))

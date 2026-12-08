@@ -159,7 +159,9 @@ def _check_fir(case: dict, metadata: OCRMetadata) -> None:
             raise HTTPException(409, "Conversation is linked to a different FIR location.")
 
 
-def persist_upload(history: Conversation, response: OCRUploadResponse, created_at, updated_at) -> None:
+def persist_upload(
+    history: Conversation, response: OCRUploadResponse, created_at, updated_at, *, original_file=None,
+) -> None:
     storage.prepare_collection()
     db = _db()
 
@@ -175,7 +177,9 @@ def persist_upload(history: Conversation, response: OCRUploadResponse, created_a
             if case and response.isFir and response.metadata:
                 _check_fir(case, response.metadata)
 
-        storage.insert(response, created_at, updated_at, user_id=history.user_id, session=session)
+        storage.insert(
+            response, created_at, updated_at, user_id=history.user_id, session=session, original_file=original_file,
+        )
         before = db.conversations.find_one_and_update(
             {**history.scope, "case_id": history.case_id, "document_id": None},
             {"$inc": {"next_sequence": 2}}, return_document=ReturnDocument.BEFORE, session=session,

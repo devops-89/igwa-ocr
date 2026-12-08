@@ -37,7 +37,10 @@ def prepare_collection():
     return collection
 
 
-def insert(response: OCRUploadResponse, created_at: datetime, updated_at: datetime, *, user_id: str, session=None) -> None:
+def insert(
+    response: OCRUploadResponse, created_at: datetime, updated_at: datetime, *,
+    user_id: str, session=None, original_file: dict | None = None,
+) -> None:
     document = response.model_dump(mode="json")
     document.update(user_id=user_id, created_at=created_at, updated_at=updated_at)
     # Include the BSON overhead of the ObjectId PyMongo will add during insert.
@@ -47,6 +50,8 @@ def insert(response: OCRUploadResponse, created_at: datetime, updated_at: dateti
         size += len(METADATA_SIZE_ERROR.encode("utf-8")) + 5
     if size > _MAX_BSON_SIZE:
         raise DocumentTooLarge("OCR result exceeds MongoDB's document size limit")
+    if original_file is not None and size + len(BSON.encode({"original_file": original_file})) <= _MAX_BSON_SIZE:
+        document["original_file"] = original_file
     collection = _collection() if session is not None else prepare_collection()
     collection.insert_one(document, session=session)
 
@@ -58,9 +63,13 @@ def find(field: str, identifier: str, *, user_id: str) -> OCRResultResponse | No
 
 def update_original_file(document_id: str, *, user_id: str, original_file: dict) -> bool:
     """Publish storage state to an existing owned OCR record without touching OCR fields."""
+    query = {"document_id": document_id, "user_id": user_id,
+             "original_file.upload_status": {"$in": ["pending", "uploading"]}}
+    if original_file.get("upload_status") == "uploading":
+        # A status write already running in a thread may finish after cancellation.
+        query["original_file.upload_status"] = "pending"
     return _collection().update_one(
-        {"document_id": document_id, "user_id": user_id},
-        {"$set": {"original_file": original_file}},
+        query, {"$set": {f"original_file.{field}": value for field, value in original_file.items()}},
     ).matched_count == 1
 
 

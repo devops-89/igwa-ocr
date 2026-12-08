@@ -1,11 +1,9 @@
-﻿"""Opt-in local OCR API benchmark with synthetic PDFs and isolated service doubles.
+"""Opt-in local OCR API benchmark with synthetic PDFs and isolated service doubles.
 
 Run: python -m pytest -q -s tests/benchmark_ocr_original_storage.py
-Set OCR_BENCHMARK_MODE=enabled on the implementation checkout. Copy this file
-into tests/ on the baseline checkout and set OCR_BENCHMARK_MODE=baseline there.
+Set OCR_BENCHMARK_MODE=enabled to run the synthetic direct-upload benchmark.
 """
 import asyncio
-from contextlib import closing
 from hashlib import sha256
 import json
 import logging
@@ -13,22 +11,22 @@ import math
 import os
 import random
 from statistics import mean, median
-from threading import Event, Thread
 from time import perf_counter
 
 import fitz
 import httpx
 import psutil
 import pytest
+from pydantic import SecretStr
 
 from config.settings import get_settings
 from main import app
 from ocr_test_auth import bearer
-from services.ocr import service
+from services.ocr import original_upload, service
 from test_ocr_auth import pipeline  # noqa: F401
 
 MODE = os.getenv("OCR_BENCHMARK_MODE", "")
-pytestmark = pytest.mark.skipif(MODE not in ("baseline", "enabled"), reason="opt-in benchmark")
+pytestmark = pytest.mark.skipif(MODE != "enabled", reason="opt-in benchmark")
 
 
 def synthetic_pdf(size):
@@ -49,7 +47,7 @@ def synthetic_pdf(size):
     ("slow", 2 * 1024**2, 4, "slow"),
     ("failure", 2 * 1024**2, 4, "failure"),
 ])
-def test_benchmark(label, size, concurrency, storage, pipeline, monkeypatch, tmp_path):
+def test_benchmark(label, size, concurrency, storage, pipeline, monkeypatch):
     logging.disable(logging.CRITICAL)
     settings = get_settings()
     payload = synthetic_pdf(size)
@@ -60,42 +58,20 @@ def test_benchmark(label, size, concurrency, storage, pipeline, monkeypatch, tmp
         return stub_result
 
     monkeypatch.setattr(service, "_run_ocr", fake_ocr)
-    stop = Event()
-    ready = Event()
-    worker_thread = None
     samples = []
     process = psutil.Process()
-    if MODE == "enabled":
-        from services.ocr import original_spool as spool, original_worker as worker
+    monkeypatch.setattr(settings, "blob_read_write_token", SecretStr("vercel_blob_rw_benchmark_fake"))
 
-        monkeypatch.setattr(settings, "ocr_original_spool_dir", str(tmp_path / "spool"))
+    async def simulated_put(self, key, content):
+        if storage == "failure":
+            raise httpx.ConnectError("simulated outage")
+        if storage == "slow":
+            await asyncio.sleep(120)
+        else:
+            await asyncio.sleep(0.005)
+        return f"https://benchmark.public.blob.vercel-storage.com/{key}"
 
-        class SimulatedBlob:
-            store_id = "benchmark"
-            calls = 0
-
-            async def put(self, key, content):
-                self.calls += 1
-                if storage == "failure":
-                    raise httpx.ConnectError("simulated outage")
-                if storage == "slow":
-                    while not stop.is_set():
-                        await asyncio.sleep(0.05)
-                else:
-                    await asyncio.sleep(0.005)
-
-        blob = SimulatedBlob()
-
-        async def consume():
-            with closing(spool.connect(settings.ocr_original_spool_dir)) as connection:
-                ready.set()
-                while not stop.is_set():
-                    if not await worker.process_one(connection, blob):
-                        await asyncio.sleep(0.02)
-
-        worker_thread = Thread(target=lambda: asyncio.run(consume()))
-        worker_thread.start()
-        assert ready.wait(5)
+    monkeypatch.setattr(original_upload.PublicBlob, "put", simulated_put)
 
     async def measure():
         sent = {}
@@ -122,18 +98,14 @@ def test_benchmark(label, size, concurrency, storage, pipeline, monkeypatch, tmp
                 return (sent.pop(marker.encode()) - began) * 1000, response.status_code
 
             await request()
-            if storage == "slow" and MODE == "enabled":
-                for _ in range(100):
-                    if blob.calls:
-                        break
-                    await asyncio.sleep(0.02)
-                assert blob.calls
             started = perf_counter()
             cpu = sum(process.cpu_times()[:2])
             times = []
+            reserved = []
             for _ in range(24 // concurrency):
                 times.extend(await asyncio.gather(*(request() for _ in range(concurrency))))
                 samples.append(process.memory_info().rss)
+                reserved.append(app.state.original_uploads.retained_bytes)
             cpu_percent = 100 * (sum(process.cpu_times()[:2]) - cpu) / (perf_counter() - started)
             durations = sorted(duration for duration, _ in times)
             print(json.dumps(dict(
@@ -141,16 +113,16 @@ def test_benchmark(label, size, concurrency, storage, pipeline, monkeypatch, tmp
                 mean_ms=round(mean(durations), 2), p50_ms=round(median(durations), 2),
                 p95_ms=round(durations[math.ceil(0.95 * len(durations)) - 1], 2),
                 cpu_pct_one_core=round(cpu_percent, 1), peak_sampled_rss_mib=round(max(samples) / 1024**2, 1),
+                peak_sampled_reserved_pdf_mib=round(max(reserved) / 1024**2, 2),
                 success_pct=100 * sum(status == 200 for _, status in times) / len(times),
             )))
             assert all(status == 200 for _, status in times)
 
+    async def run():
+        async with app.router.lifespan_context(app):
+            await measure()
+
     try:
-        asyncio.run(measure())
+        asyncio.run(run())
     finally:
-        stop.set()
-        if worker_thread is not None:
-            worker_thread.join(timeout=10)
-            assert not worker_thread.is_alive()
-            spool._staging.submit(lambda: None).result(timeout=10)
         logging.disable(logging.NOTSET)
