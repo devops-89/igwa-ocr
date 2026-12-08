@@ -12,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 from config.settings import Settings, get_settings
 from services.ocr import gemini_client, gemini_key_manager, groq_client, history, storage, utils
+from services.ocr.original_spool import schedule_original
 from services.ocr.application import attach_application, build_marked_text
 from services.ocr.gemini_client import GeminiMetadataError, GeminiOCRError, Payload
 from services.ocr.groq_client import GroqMetadataError, GroqOCRError
@@ -253,7 +254,7 @@ async def process_ocr(files: UploadFile | list[UploadFile]) -> OCRResultResponse
 
 
 async def _process_validated_document(
-    data: Payload, mime_type: str, names: list[str], settings: Settings,
+    data: Payload, mime_type: str, names: list[str], settings: Settings, *, user_id: str | None = None,
 ) -> OCRResultResponse:
     filename = ", ".join(names)
 
@@ -261,6 +262,10 @@ async def _process_validated_document(
     gemini_key_manager.request_id_var.set(document_id)  # correlates every [OCR] log line of this request
     started = time.perf_counter()
     logger.info("OCR upload received: document_id=%s files=%d filename=%s", document_id, len(names), filename)
+
+    if (user_id is not None and settings.ocr_original_spool_dir
+            and mime_type == "application/pdf" and isinstance(data, bytes)):
+        schedule_original(settings, document_id, user_id, filename, data)
 
     ocr_data, ocr_model, ocr_provider, metadata = await _run_ocr(data, mime_type, document_id, settings)
 
@@ -309,7 +314,7 @@ async def process_upload(
         logger.error("OCR conversation lookup failed: %s", type(exc).__name__)
         raise HTTPException(503, "Conversation history is unavailable.") from None
     try:
-        record = await _process_validated_document(*document, settings)
+        record = await _process_validated_document(*document, settings, user_id=user_id)
         response = await _persist_upload(record, conversation)
     except HTTPException as exc:
         if not conversation.new and exc.status_code in {413, 502, 503}:

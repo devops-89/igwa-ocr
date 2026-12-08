@@ -65,6 +65,12 @@ class Settings(BaseSettings):
 
     max_file_size_mb: int = 20
 
+    ocr_original_spool_dir: str = ""
+    ocr_original_spool_max_mb: int = Field(default=512, ge=1)
+    ocr_original_blob_token: SecretStr = SecretStr("")
+    ocr_original_blob_connect_timeout: float = Field(default=5, gt=0)
+    ocr_original_blob_upload_timeout: float = Field(default=120, gt=0)
+
     # --- OCR: Gemini (ordered key failover) -> Groq, whole document ---
     ocr_enable_gemini_fallback: bool = True  # False skips Gemini entirely
     ocr_enable_groq_fallback: bool = True

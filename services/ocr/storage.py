@@ -56,6 +56,14 @@ def find(field: str, identifier: str, *, user_id: str) -> OCRResultResponse | No
     return OCRResultResponse.model_validate(document) if document is not None else None
 
 
+def update_original_file(document_id: str, *, user_id: str, original_file: dict) -> bool:
+    """Publish storage state to an existing owned OCR record without touching OCR fields."""
+    return _collection().update_one(
+        {"document_id": document_id, "user_id": user_id},
+        {"$set": {"original_file": original_file}},
+    ).matched_count == 1
+
+
 def update_metadata(
     document_id: str, *, user_id: str, conversation_id: str | None = None, session=None, **changes: object
 ) -> bool:

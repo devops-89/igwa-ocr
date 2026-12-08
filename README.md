@@ -237,3 +237,173 @@ The metadata task updates the OCR result and the existing history message in the
 including recording a failed metadata status. A verified FIR number can title a new or default
 conversation while preserving manual titles. OCR has no client retry key. Resubmitting a file
 may create another OCR result, and omitting `conversation_id` can start an independent conversation.
+
+## Original OCR PDF storage
+
+The authenticated upload route validates the multipart files, resolves the owned
+conversation, and runs Gemini OCR with the existing Groq fallback. OCR and the
+history messages commit together in MongoDB. Metadata returned by the OCR model
+is stored in that transaction. The existing FastAPI background metadata path
+handles text-only fallback. The upload already reads the validated PDF into bytes
+and FastAPI closes its request-owned temporary upload afterward. Previously only
+OCR output and the filename were persisted, leaving history without PDF bytes or
+a storage key.
+
+With a spool configured, the OCR handler offers the existing PDF bytes to a
+single staging thread before calling the OCR provider. The request never waits for
+the staging thread, worker, Vercel, or the storage metadata update. The spool uses
+SQLite transactions on a persistent local volume, capped at eight in-flight
+staging submissions per API process, 4,096 durable jobs, and a configurable PDF
+byte budget. SQLite reuses freed pages. Allow additional disk space for database
+pages and the rollback journal, and enforce a volume quota if a hard physical
+limit is required. Staging creates one durable copy of the validated bytes.
+
+A separate supervised worker handles one upload at a time and holds an
+OS-backed SQLite lock for its spool. Uploads can finish before OCR commits. The
+worker keeps the terminal result locally, then publishes it to the owned OCR
+document when the transaction becomes visible. Updates match both document and
+user IDs and atomically set only the nested storage field in
+`Igwa.ocr_documents`. Storage progresses through `pending`, `uploading`,
+`completed` or `failed`, independently of OCR status. Legacy records, images, and unregistered uploads may
+lack this field. The field can also be absent while a job is queued or a MongoDB
+write is unavailable. Existing API responses continue to omit it.
+
+The worker makes at most five attempts with exponential delays of 5, 10, 20 and
+40 seconds after failures. The deterministic key uses the authenticated user ID
+and the server-generated document ID. Retrying writes the same immutable bytes
+to the same private object, including after an interrupted worker. The SQLite
+payload is cleared on upload success or terminal failure. For an upload without
+an OCR record, the worker allows 24 hours for OCR to commit, then attempts to
+delete the orphan. Unreconciled jobs expire at 48 hours and emit an expiration
+log for operator follow-up. Keep the OCR deadline below the orphan grace period.
+
+### Deployment
+
+Create a dedicated **private** Vercel Blob store and supply its read-write token
+only to the OCR upload worker. Vercel supports scoped, expiring direct access to
+private blobs. The repository's legacy Case Diary entrypoint references a
+package absent from this checkout, so its store configuration could not be
+verified. Use the same Vercel service with dedicated private OCR credentials.
+See [Vercel private storage](https://vercel.com/docs/vercel-blob/private-storage)
+and [Vercel signed URLs](https://vercel.com/changelog/signed-urls-are-now-available-for-vercel-blob).
+
+| Variable | Where | Default |
+| --- | --- | --- |
+| `OCR_ORIGINAL_SPOOL_DIR` | API and worker | Blank, which disables staging. Use the same persistent absolute path. |
+| `OCR_ORIGINAL_SPOOL_MAX_MB` | API | 512 MiB of queued PDF payloads |
+| `OCR_ORIGINAL_BLOB_TOKEN` | Worker | Blank. Provide a dedicated private store read-write token. |
+| `OCR_ORIGINAL_BLOB_CONNECT_TIMEOUT` | Worker | 5 seconds |
+| `OCR_ORIGINAL_BLOB_UPLOAD_TIMEOUT` | Worker | 120 seconds total per request |
+| `MONGODB_URI` | API and worker | Existing MongoDB configuration. Worker needs update permission on `Igwa.ocr_documents`. |
+
+Use a local persistent volume with SQLite locking, service-account-only
+permissions, and encryption at rest. For multiple API hosts, give each host its
+own persistent spool and supervised worker. Keep the same Vercel store across
+restarts and token rotations. Restrict access to logs and spool files. Healthy
+storage logs contain document IDs, statuses, safe error types, and durations.
+
+Example systemd unit for a host already running the OCR API under the `igwa`
+account. Set the API's spool path to `/var/lib/igwa-ocr/originals` as well.
+Provision the volume before enabling the feature.
+
+```ini
+[Unit]
+Description=IGWA OCR original PDF worker
+After=network-online.target
+
+[Service]
+User=igwa
+Group=igwa
+WorkingDirectory=/opt/igwa-ocr
+StateDirectory=igwa-ocr
+StateDirectoryMode=0700
+UMask=0077
+Environment=OCR_ORIGINAL_SPOOL_DIR=/var/lib/igwa-ocr/originals
+EnvironmentFile=/etc/igwa/ocr-original-worker.env
+ExecStart=/opt/igwa-ocr/.venv/bin/python -m services.ocr.original_worker
+Restart=on-failure
+RestartSec=5
+Nice=10
+CPUWeight=25
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The worker requires Python 3.11 or later and uses the existing Python
+dependencies. Container deployments can run the same command under their
+supervisor with the persistent local volume mounted in both services. No unit
+was installed and no production credentials or services were used.
+
+### Example stored OCR record
+
+The following Mongo shell example omits unrelated OCR and metadata fields.
+
+```javascript
+{
+  document_id: "941df121-ebcc-4aff-ad1d-96c0e330b038",
+  user_id: "507f1f77bcf86cd799439011",
+  status: "completed",
+  original_file: {
+    filename: "FIR.pdf",
+    storage_provider: "vercel_blob",
+    storage_store_id: "exampleStore",
+    storage_key: "ocr-documents/507f1f77bcf86cd799439011/941df121-ebcc-4aff-ad1d-96c0e330b038/original.pdf",
+    content_type: "application/pdf",
+    file_size: 245678,
+    upload_status: "completed",
+    retry_count: 0,
+    uploaded_at: ISODate("2026-12-08T08:10:01Z"),
+    last_attempt_at: ISODate("2026-12-08T08:10:00Z"),
+    last_error: null
+  }
+}
+```
+
+For the future Chatbot integration, resolve the message's `ocr_document_id`
+under the authenticated owner's conversation, retrieve the owned OCR record,
+and require that `original_file.upload_status` is `completed`. Use the stored
+store ID and key to sign a short-lived, object-scoped GET against the private
+store. Treat missing and unsuccessful storage states as unavailable.
+
+### Operational limits
+
+OCR can succeed while original storage is unavailable. If the process dies
+before the asynchronous SQLite commit, the in-memory handoff can be lost. A
+full queue, spool write failure, expired reconciliation, or lost spool volume
+can also leave the original unavailable. The worker logs these conditions.
+Previously uploaded originals cannot be reconstructed from the OCR record.
+
+### Local verification
+
+The suite passed 424 tests with `tests/test_diary.py` excluded because this
+checkout lacks `igwa_diary`. The storage tests used local SQLite,
+simulated Vercel responses and a MongoDB test double. They exercised both
+completion orders, a 60-second upload, a killed and restarted worker,
+duplicate-worker locking, retries, cleanup, MongoDB write failure and
+recovery, concurrent metadata updates, ownership, history, and staging failure.
+
+The opt-in `tests/benchmark_ocr_original_storage.py` compared pre-change HEAD
+and enabled storage on byte-identical synthetic PDFs. Each scenario used 24
+measured requests and a fixed 40 ms OCR provider stub. Latency ends when the
+ASGI response body is sent. CPU is percent of one core and RSS is peak sampled
+process memory. Both include the worker thread used by the benchmark harness.
+Slow storage holds the worker during the measured requests. The restart and
+60-second tests are separate from the benchmark.
+
+| Scenario | Mean ms before → after | P50 ms before → after | P95 ms before → after | CPU % before → after | RSS MiB before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Small, 17 KiB | 59.51 → 59.43 | 59.32 → 58.65 | 65.47 → 70.50 | 24.8 → 63.8 | 125.3 → 126.5 |
+| Medium, 2 MiB | 75.49 → 79.13 | 74.57 → 78.06 | 91.84 → 97.91 | 37.7 → 110.1 | 127.7 → 151.0 |
+| Large, 12 MiB | 180.93 → 143.68 | 175.33 → 137.45 | 244.08 → 189.24 | 50.8 → 128.7 | 137.8 → 272.8 |
+| Four concurrent | 118.18 → 139.44 | 119.46 → 133.90 | 141.47 → 176.14 | 84.3 → 147.3 | 128.2 → 152.0 |
+| Four concurrent, slow storage | 131.82 → 130.31 | 137.57 → 129.18 | 148.68 → 158.80 | 74.5 → 148.6 | 128.5 → 149.9 |
+| Four concurrent, storage failure | 143.46 → 120.62 | 141.55 → 114.91 | 189.60 → 147.47 | 72.6 → 149.2 | 128.5 → 153.8 |
+
+OCR succeeded for 100% of requests in each scenario before and after. There
+is no request dependency on upload completion. The local measurements still
+show concurrent latency and resource overhead with the staging and simulated
+upload worker active. Staging writes from a view of the existing bytes to
+avoid SQLite binding a second full-size buffer. Queued PDF bytes remain in
+memory until they reach the staging thread. Zero regression remains unverified
+with a separately supervised worker, the production volume, and live providers.

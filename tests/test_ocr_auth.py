@@ -107,7 +107,7 @@ def test_auth_rejection_precedes_ocr_and_document_access(
     ("invalid_csrf_cookie", 403), ("encoded_csrf_cookie", 200),
 ])
 def test_upload_csrf(case, expected, pipeline, monkeypatch, ocr_collection):
-    monkeypatch.setattr(main.app.state, "ocr_origins", [ORIGIN])
+    monkeypatch.setitem(main.app.state._state, "ocr_origins", [ORIGIN])
     auth = f"accessToken={token()}"
     csrf = f"{auth}; csrf-token=test"
     headers = {
