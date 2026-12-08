@@ -113,6 +113,9 @@ class GeminiLiveService:
         else:
             await connection.send_realtime_input(text=value)
 
+    async def send_image(self, connection: AsyncSession, image: bytes) -> None:
+        await connection.send_realtime_input(video=types.Blob(data=image, mime_type="image/jpeg"))
+
     async def send_tools(self, connection: AsyncSession, results: list[types.FunctionResponse]) -> None:
         await connection.send_tool_response(function_responses=results)
 

@@ -49,18 +49,91 @@ socket.add(jsonEncode({
   'conversation_id': existingConversationId, // null for a new conversation
   'language': 'hinglish', // auto, en, hi, hinglish
   'request_id': startRequestId, // optional, stable for retries of this start
+  'extended_events': true,
 }));
 ```
 
 Wait for `session.started` before streaming microphone frames. Store its `conversation_id` as the active conversation and read `input_rate`, `output_rate`, `chunk_ms`, `workflow_enabled`, and `workflow_writes`. The last two flags are the source of truth for enabling workflow and write controls in this session. The app does not send an `allow_writes` field on the public socket.
 
 - Capture mono signed PCM16 little-endian. Resample as needed and send binary frames of `input_rate * chunk_ms * 2 / 1000` bytes. With 16 kHz and 20 ms, each frame is 640 bytes. Use raw samples without WAV headers or Base64.
-- Play incoming binary frames as mono PCM16 little-endian at `output_rate`, currently 24 kHz. Bound the playback queue and flush it on `assistant.interrupted`, `assistant.reset`, or disconnect. Use `assistant.audio_started` and `assistant.audio_complete` to track playback generations.
-- Upsert `transcript.user` and `transcript.assistant` by `sequence_number` within a connection. Replace the existing caption with `text` and use `is_final` to mark it final. The socket accepts spoken input through audio frames.
+- Play incoming binary frames as mono PCM16 little-endian at `output_rate`, currently 24 kHz. Output messages vary in length up to 3,840 bytes (80 ms). If the existing player needs 20 ms blocks, buffer into 960-byte blocks and play the final tail. Bound the playback queue and flush it on `assistant.interrupted`, `assistant.reset`, or disconnect. Use `assistant.audio_started` and `assistant.audio_complete` to track playback generations.
+- Upsert `transcript.user` and `transcript.assistant` by `sequence_number` within a connection. Replace the caption with `text`, mark it final with `is_final`, and show cancellation with `interrupted`. Socket transcript numbers are separate from persisted history sequence numbers.
 - Send `microphone.mute` and `microphone.unmute` as JSON controls. Pause capture during `session.reconnecting` and resume after `session.recovered`. On a fresh socket, send the previous `conversation_id` in a new `session.start`. If startup failed before returning an ID, reuse the original `request_id` for that same start.
-- To end the session, send `{"type":"session.end"}`, release audio resources, and let the server close the socket after its history flush. Clear socket-local previews on disconnect.
+- Send `{"type":"audio.stream_end"}` after the last PCM frame when capture stops and the session should remain open. Muting already sends an end marker and drops unsent capture. Unmute before restarting capture.
+- To end the session after a response, wait for `turn.completed`, stop capture, send `{"type":"session.end"}`, and release audio resources. The server flushes history, emits `session.ended` for extended clients, and closes normally. Ending mid-turn can cancel input or output. Clear socket-local previews on disconnect.
+
+### Flutter transport and callbacks
+
+In `GeminiLiveService`, replace the provider socket and JSON codec with the IGWA transport above. Keep the existing recorder, resampler, playback queue, echo suppression and Bluetooth routing. Start sending raw PCM after `session.started`. Route binary responses to the existing player, including frames interleaved with JSON events. The existing IGWA access token is the native connection credential. Provider keys, system instructions, model settings and tools are managed by the backend.
+
+In `HomeChatbotController`, map `session.started` to readiness, the two transcript events to caption upserts, `speech.started` and `speech.ended` to microphone activity, `assistant.interrupted` and `assistant.reset` to playback flushes, and `turn.completed` to turn completion. The transport can emit completion while buffered audio is still playing. Preserve playback completion callbacks for device-level state. Register listeners once per socket and ignore stale callbacks after reconnect. Keep conversation selection and attachment UI state in the controller.
+
+### Typed input with optional attachments
+
+Send a typed turn when listening and no speech is in flight. Pause recorder delivery while submitting if needed to avoid mixing it with a spoken turn. Resume capture for the next spoken turn or for barge-in once playback begins. The accepted typed question is echoed as a final `transcript.user` with `input_kind: "text"`. Assistant audio and transcripts use the same events as spoken input. Enable output transcription on the server for persisted spoken answers and captions.
+
+```json
+{"type":"message.send","text":"Summarize this note aloud.","text_attachment":"The site inspection started at 09:30."}
+```
+
+Use the existing image picker, apply orientation, resize to at most 1,024 pixels per side and JPEG-encode to at most 40 KiB. Use one still image per message. The backend verifies and re-encodes it before delivery. A text attachment is inline plain text. History stores the question and finalized assistant transcript. Image bytes and the input attachment text are per-turn context.
+
+```dart
+// Imports also used by the socket example: dart:convert, dart:io, dart:typed_data.
+void sendTurn(WebSocket socket, String text,
+    {String? textAttachment, Uint8List? jpeg}) {
+  if (jpeg != null && jpeg.length > 40 * 1024) {
+    throw ArgumentError('Compress the JPEG to 40 KiB or less.');
+  }
+  final message = jsonEncode({
+    'type': 'message.send',
+    'text': text,
+    if (textAttachment != null) 'text_attachment': textAttachment,
+    if (jpeg != null) 'image': {'mime_type': 'image/jpeg', 'data': base64Encode(jpeg)},
+  });
+  if (utf8.encode(message).length > 60000) {
+    throw ArgumentError('The combined voice message is too large.');
+  }
+  socket.add(message);
+}
+```
 
 ## 3. Upload a PDF and show OCR status
+
+### PDF questions and multiple attachments
+
+After readiness, POST a PDF to the configured OCR service with the current `conversation_id` and multipart `file` field. An existing PDF already uploaded to that conversation can be selected by its returned UUID. For OCR documents in a different conversation, switch to that conversation or upload through the OCR API using the active conversation ID.
+
+```dart
+// import 'package:http/http.dart' as http;
+final upload = http.MultipartRequest('POST', ocrBase.resolve('/python/ocr/upload'))
+  ..headers['Authorization'] = 'Bearer $accessToken'
+  ..fields['conversation_id'] = conversationId
+  ..files.add(await http.MultipartFile.fromPath('file', pdfPath));
+final response = await http.Response.fromStream(await upload.send());
+if (response.statusCode < 200 || response.statusCode >= 300) {
+  throw StateError('OCR upload failed (${response.statusCode})');
+}
+final result = jsonDecode(response.body) as Map<String, dynamic>;
+final id = result['document_id'];
+if (result['success'] != true || result['conversation_id'] != conversationId ||
+    id is! String ||
+    !RegExp(r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
+        caseSensitive: false).hasMatch(id)) {
+  throw StateError('OCR returned an invalid document reference.');
+}
+socket.add(jsonEncode({
+  'type': 'ocr.attach',
+  'conversation_id': conversationId,
+  'document_ids': {...selectedDocumentIds, id}.toList(),
+}));
+```
+
+Send the entire selected set of up to five distinct PDFs. A successful `ocr.attached` replaces the previous selection. Send an empty array to clear it. A rejected binding leaves the previous selection active. Wait for the acknowledgement before asking a typed or spoken question. On a new socket, rebind after readiness. An upstream provider reconnect on the same socket keeps the selection.
+
+`ocr.attached` reports the current OCR and metadata status. Poll authenticated `GET /python/ocr/{document_id}/metadata` for updates to `metadata_status` or rebind to refresh the snapshot. OCR text can be available while metadata extraction is pending. The assistant searches and retrieves bounded pages from the complete text. Use the existing full OCR GET endpoint for document rendering.
+
+### Verified FIR for the Case Diary workflow
 
 1. When the user asks to upload by voice, wait for `upload_required`. To start from an upload button, send `{"type":"fir.upload.request"}` and wait for the same event.
 2. For `upload_kind: "fir"`, verify the emitted `conversation_id` matches the active session and that the request is for `POST /python/ocr/upload` with `file_field: "file"`. Select a PDF and send a multipart request to the configured OCR base. Include the authenticated user's access token for native or the browser cookie and CSRF pair.
@@ -149,6 +222,55 @@ Before rolling out, verify these scenarios with an approved test account and tes
 - Request generation again and approve. Verify the returned case ID, diary ID, and PDF link. Then test progress and locking as separate confirmed actions.
 - Test missing narrative, missing required fields, write permission disabled, cancelled upload, and connection loss after approval. Confirm the UI gives the applicable next step.
 - Reopen history and verify that finalized voice transcripts and diary workflow entries appear for the correct user and conversation.
+
+## 7. WebSocket schema reference
+
+Every JSON message is an object with a string `type`. Request fields are closed. Omit optional fields or use null where permitted. Control messages over 4,096 characters are accepted only for `message.send` and `fir.application.provide`. The JSON ceiling is 60,000 UTF-8 bytes. Keep the deployment transport cap at 65,536 bytes.
+
+| Client type | Fields beyond `type` |
+| --- | --- |
+| `session.start` | Optional `conversation_id: string/null`, `request_id: string/null` (1–64 letters, digits, underscores or hyphens), `csrf_token: string/null` (max 1,024 characters), `language: "auto"/"en"/"hi"/"hinglish"`, `extended_events: bool` and legacy `fir_upload_expected: bool`. Defaults are null, `auto` and false respectively. |
+| `message.send` | Required `text: string` (1–3,000 characters). Optional `text_attachment: string/null` (1–4,000 characters) and `image: object/null` with `mime_type: "image/jpeg"` and `data: string` (standard Base64, up to 54,616 characters, no data URL prefix). Text fields must contain non-whitespace and exclude NUL. |
+| `ocr.attach` | Required `conversation_id: string` (24 hex characters), `document_ids: string[]` (0–5 UUIDs). |
+| `microphone.mute`, `microphone.unmute`, `audio.stream_end`, `session.end`, `fir.upload.request` | None. |
+| `upload_completed`, `upload_failed` | Required `document_id` UUID for completion or `reason: "unsupported_file"/"upload_error"/"cancelled"` for failure. |
+| `fir.application.provide` | Required `document_id` UUID, `text: string` (1–12,000 characters) and `verified: true`. The text limit applies to manually supplied application text. |
+| `workflow.confirm`, `workflow.cancel` | Required `confirmation_id` UUID issued by the server. |
+| `evidence.upload.completed` | Required `request_id` UUID and `evidence_ids: string[]` (1–10 entries, 1–128 characters each). |
+| `evidence.upload.failed` | Required `request_id` UUID and `reason: "cancelled"/"upload_error"/"outcome_unknown"`. |
+| `metrics.playback`, `metrics.interruption` | Optional telemetry controls. When sent, require `milliseconds: number` from 0 through 10,000. |
+| `fir.simulate` | No fields. Available for legacy mock clients. |
+
+| Server type | Fields beyond `type` |
+| --- | --- |
+| `session.started` | `session_id` and `conversation_id` strings, `chunk_ms`, `input_rate` and `output_rate` integers, `mock_tools`, `workflow_enabled`, `workflow_writes` and `workflow_writes_configured` booleans. |
+| `session.reconnecting`, `session.ended` | None. `session.ended` requires extended events. |
+| `session.recovered` | `resumed: bool` indicates use of the backend's Gemini resumption handle. |
+| `state.changed` | `state: "listening"/"processing"/"speaking"/"interrupted"/"reconnecting"`. |
+| `speech.started`, `speech.ended` | None. Extended events produced from provider activity or transcription when available. |
+| `transcript.user`, `transcript.assistant` | `text: string`, `sequence_number: int`, `is_final: bool`, `interrupted: bool`. Typed user events add `input_kind: "text"`. |
+| `assistant.audio_started`, `assistant.audio_complete`, `assistant.interrupted`, `assistant.reset` | `generation: int`. Interruption and reset advance the generation. Flush both application and device playback buffers. |
+| `turn.completed` | `generation: int`, `interrupted: bool`. Requires extended events. |
+| `history.saved` | `sequence_number: int` from MongoDB and `role: "user"/"assistant"`. Refresh history after close if needed. |
+| `ocr.attached` | `conversation_id: string`, `documents: object[]` with string fields `document_id`, `filename`, `status` and `metadata_status`. Historical records may omit status details. |
+| `workflow.changed` | `state: "NO_FIR"/"FIR_UPLOADED"/"DIARY_GENERATED"`, `document_id: string/null`, `case_id: string/null`. |
+| `tool_started`, `tool_completed` | `tool: string`. Completion adds `ok: bool` and `code: string/null`, with optional `document_id: string` and `result: object` for applicable workflow tools. |
+| `case_selection_required` | `cases: object[]`. Each candidate includes `id` and can include display metadata such as title and FIR number. Ask the user to choose by voice or typed message. |
+| `upload_required` | `upload_kind: "fir"/"evidence"`, `method: "POST"`, `path`, `conversation_id` and `file_field` strings. FIR adds `timeout_seconds` number. Evidence adds `request_id`, `case_id`, `category_field` and `description_field` strings. |
+| `upload_completed`, `ocr_processing`, `ocr_completed` | `document_id` plus available diagnostics `ocr_status`, `metadata_status`, `metadata_code`, `document_type`, `classification` and `diary_code` strings or null, `page_count: int/null`, `text_char_count: int`, `qna_ready` and `diary_eligible` booleans. Optional `missing_fields` and `invalid_fields` string arrays. `ocr_completed` also carries `status: string` and `ready: bool`. |
+| `confirmation_required` | `confirmation_id: string`, `operation: "generate_case_diary"/"add_case_progress"/"lock_diary"`, `preview: object`, `expires_in_seconds: int`, and `verified_document_id: string` for generation. |
+| `workflow.result` | `operation: string/null` and `result: object` containing `ok: bool`, optional `code: string` and operation-specific details. |
+| `diary_generated`, `progress_added`, `diary_locked`, `diary.pdf.context` | Operation result or refreshed case/diary snapshot. See the canonical IDs, URL fields, statuses and revision rules in section 4. |
+| `fir.application.result` | `ok: bool` and optional `code: string` and `document_id: string`. |
+| `evidence.upload.status` | Evidence receipt described in section 5. |
+| `error` | `code: string`, `message: string`, `retryable: bool`. |
+
+### Error handling
+
+- `INPUT_BUSY` keeps the socket open. Keep the typed draft, wait for `state.changed` to report `listening`, then let the user submit again. `INVALID_IMAGE` keeps the socket open and calls for a new JPEG. `INVALID_MESSAGE` and `INVALID_AUDIO` can close the socket. Validate payload sizes, types and PCM frame lengths locally.
+- `OCR_ATTACH_UNAVAILABLE` means at least one reference failed verification. Refresh document IDs in the current conversation. `OCR_ATTACH_BUSY` and `OCR_ATTACH_TIMEOUT` permit retry. `OCR_ATTACH_DISABLED` requires real read tools and function calling. Use the previous verified selection until a new `ocr.attached` arrives.
+- `INPUT_DROPPED` means the typed input was lost before the backend accepted it. `TEXT_RESPONSE_INTERRUPTED` means the question was accepted but the reply was interrupted. Reconcile with the transcript and history before resubmitting. On `session.reconnecting`, pause capture, flush playback, and clear unconfirmed write previews. Resume capture on `session.recovered`. If the socket closes, reconnect with the same conversation ID and rebind documents.
+- Opening errors can arrive as an HTTP upgrade rejection or a WebSocket error event. Use the existing application auth refresh flow for expired JWTs. Correct Origin or CSRF configuration for browser policy errors. Normal close is 1000. Policy or validation failures use 1008, transient errors use 1013, and unexpected server errors use 1011. Use bounded reconnect backoff and obey `retryable`. A write with an ambiguous outcome requires reconciliation through the existing Diary and history reads before another approval.
 
 ## Source references
 

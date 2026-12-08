@@ -32,6 +32,7 @@ class VoiceSession:
     case_id: str | None = None
     document_id: str | None = None
     ocr_document_id: str | None = None
+    attached_ocr_ids: tuple[str, ...] = ()
     microphone_muted: bool = False
     assistant_speaking: bool = False
     workflow: Literal["NO_FIR", "FIR_UPLOADED", "DIARY_GENERATED"] = "NO_FIR"

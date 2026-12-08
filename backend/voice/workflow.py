@@ -25,7 +25,7 @@ from backend.voice.function_tools import Arguments, Identifier, Pagination, fail
 from backend.voice.ocr_result import (
     document_classification, fir_classification_error, metadata_fields, ocr_state, ocr_text, ocr_text_ready,
 )
-from backend.voice.real_tools import CaseSelection, Conversation, OCRSelection, ROOT, bounded_fields, canonical_uuid, conversation_ocr_ids, rows, select_fields
+from backend.voice.real_tools import READ_TOOLS, CaseSelection, Conversation, OCRSelection, ROOT, bounded_fields, canonical_uuid, conversation_ocr_ids, rows, select_fields
 
 Correction = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
 FIR_FIELDS = {
@@ -61,7 +61,7 @@ class AddProgress(CaseSelection):
 
 WORKFLOW_TOOLS = {
     "request_fir_upload": (Arguments, "Open the FIR PDF upload flow. A pending response means the user can now select a file, not that OCR succeeded."),
-    "get_ocr_document": (OCRSelection, "Read selected fields or a targeted OCR excerpt from an owned document, including non-FIR documents."),
+    "get_ocr_document": READ_TOOLS["get_ocr_document"],
     "get_fir_metadata": (OCRSelection, "Read FIR metadata for the verified OCR document. Never infer missing fields."),
     "get_conversation_history": (Conversation, "Read recent completed messages in the active conversation."),
     "get_user_cases": (Pagination, "List the caller's cases newest first, including the total count."),
@@ -424,8 +424,10 @@ class VoiceWorkflow:
                     for row in items if row.get("status") == "completed"
                 ]}
             if name in ("get_ocr_document", "get_fir_metadata"):
+                if name == "get_ocr_document" and self.session.attached_ocr_ids and self.access.uses_attached_ocr(args):
+                    return await self.access.read_attached_ocr(user, args)
                 if name == "get_fir_metadata":
-                    args = {**args, "excerpt_query": ""}
+                    args = {**args, "excerpt_query": "", "text_offset": None}
                 if self.awaiting_fir and (name == "get_fir_metadata" or not self.verified_document_id):
                     return failure("OCR_NOT_VERIFIED")
                 if not self.verified_document_id and self.last_fir_status not in (
@@ -444,7 +446,7 @@ class VoiceWorkflow:
                         if code := fir_classification_error(document):
                             return failure(code)
                     elif document.get("metadata_status") != "completed" or not metadata_fields(document):
-                        if not args.get("excerpt_query"):
+                        if not args.get("excerpt_query") and args.get("text_offset") is None:
                             return failure("OCR_METADATA_UNAVAILABLE")
                         document = {**document, "metadata": None}
                     result = await self.access.ocr_fields(current, args, result=document)

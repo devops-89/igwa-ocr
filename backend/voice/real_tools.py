@@ -11,7 +11,7 @@ from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
 from backend.auth import verify_access_token
-from backend.db import db_errors, get_db
+from backend.db import db_errors, get_db, get_ocr_db
 from backend.resource_access import _case_filter, authorize_references
 from backend.service import APIError
 from backend import history_service
@@ -61,6 +61,7 @@ class OCRSelection(CaseSelection):
         "accused_names", "legal_sections", "application_summary", "document_narrative",
     ]] = Field(default_factory=list, max_length=16)
     excerpt_query: str = Field("", max_length=120)
+    text_offset: int | None = Field(None, ge=0, le=16_777_216)
 
 
 class DiaryList(CaseSelection):
@@ -86,7 +87,7 @@ READ_TOOLS = {
     "get_cases": (Pagination, "List the authenticated user's cases newest first, with total count."),
     "get_case_status": (CaseSelection, "Read status of an owned case. Omit ID for the selected or sole case."),
     "get_case_details": (CaseDetails, "Read selected fields of an owned case. An empty fields list requests a case overview."),
-    "get_ocr_document": (OCRSelection, "Read requested metadata or a query-matched excerpt from linked, owned OCR. Empty fields without a query return basic FIR metadata."),
+    "get_ocr_document": (OCRSelection, "Use for questions about attached documents. Read owned OCR metadata, a query-matched excerpt, or text pages (text_offset=0 then next_text_offset). If multiple documents match, identify the document before reading."),
     "get_latest_diary": (CaseSelection, "Read metadata for the latest diary. For actual investigation text use get_diary_progress."),
     "get_case_diaries": (DiaryList, "List recent diaries for an owned case, optionally including current PDF URLs."),
     "get_diary_progress": (DiaryProgress, "Get actual investigation progress text, latest first. Increase limit for previous entries or select a diary from get_case_diaries."),
@@ -211,6 +212,24 @@ def conversation_ocr_ids(user, conversation_id):
     return {document_id for value in values if (document_id := canonical_uuid(value))}
 
 
+def attached_ocr_records(owner, conversation_id, document_ids, *, include_content=False, include_text=False):
+    projection = {"_id": 0, "document_id": 1, "filename": 1, "status": 1, "metadata_status": 1}
+    if include_content:
+        projection["metadata"] = 1
+    if include_text:
+        projection["ocr_data.full_text"] = 1
+    with db_errors():
+        records = list(get_ocr_db().ocr_documents.find(
+            {"user_id": owner, "conversation_id": conversation_id,
+             "document_id": {"$in": list(document_ids)}, "deleted_at": None},
+            projection,
+        ))
+    by_id = {record["document_id"]: record for record in records}
+    if any(document_id not in by_id for document_id in document_ids):
+        raise APIError(404, "resource_not_found", "An OCR document is unavailable in this conversation.")
+    return [by_id[document_id] for document_id in document_ids]
+
+
 class RealReads:
     def __init__(self, settings, token, owner, conversation_id, *, session=None):
         self.settings = settings
@@ -225,6 +244,38 @@ class RealReads:
             raise APIError(401, "invalid_token", "The access token is invalid.")
         await run_in_threadpool(transcript_service.open_conversation, user, self.conversation_id)
         return user
+
+    async def attach_ocr(self, conversation_id, refs):
+        if conversation_id != self.conversation_id:
+            raise APIError(404, "resource_not_found", "The OCR conversation is unavailable.")
+        user = await self.authorize()
+        document_ids = tuple(dict.fromkeys(map(canonical_uuid, refs)))
+        if None in document_ids:
+            raise APIError(400, "invalid_document_id", "An OCR document ID is invalid.")
+        records = await run_in_threadpool(attached_ocr_records, user.user_id, conversation_id, document_ids)
+        self.session.attached_ocr_ids = document_ids
+        return records
+
+    def uses_attached_ocr(self, args):
+        ids = self.session.attached_ocr_ids if self.session else ()
+        explicit = args.get("document_id")
+        return bool(ids and (not explicit or canonical_uuid(explicit) in ids)
+                    and not args.get("case_id") and args.get("selection") != "newest")
+
+    async def read_attached_ocr(self, user, args):
+        ids = self.session.attached_ocr_ids
+        document_id = canonical_uuid(args.get("document_id"))
+        if not document_id and len(ids) != 1:
+            return {**failure("OCR_DOCUMENT_AMBIGUOUS"), "document_ids": list(ids)}
+        document_id = document_id or ids[0]
+        record, = await run_in_threadpool(
+            attached_ocr_records, user.user_id, self.conversation_id, (document_id,),
+            include_content=True, include_text=bool(args.get("excerpt_query")) or args.get("text_offset") is not None,
+        )
+        if record.get("status") != "completed":
+            return failure("OCR_FAILED" if record.get("status") == "failed" else "OCR_PENDING")
+        result = await self.ocr_fields(document_id, args, result=record)
+        return {**result, "metadata_status": record.get("metadata_status")}
 
     async def diary_read(self, path, params=None):
         return await api_client.read(self.settings.diary_api_base_url, ROOT + path, self.token, params)
@@ -332,6 +383,8 @@ class RealReads:
             if explicit and canonical_uuid(explicit) != current_document_id:
                 return failure("OCR_DOCUMENT_MISMATCH")
             return await self.ocr_fields(current_document_id, args)
+        if self.uses_attached_ocr(args):
+            return await self.read_attached_ocr(user, args)
         explicit = args.get("document_id")
         case_requested = (args.get("case_id") or args.get("selection") == "newest"
                           or (self.session and self.session.case_id))
@@ -355,13 +408,21 @@ class RealReads:
 
     async def ocr_fields(self, document_id, args, *, linked=False, result=None):
         query = args.get("excerpt_query", "")
+        offset = args.get("text_offset")
         if result is None:
-            result = await self.read_ocr(document_id, linked=linked, excerpt=bool(query))
+            result = await self.read_ocr(document_id, linked=linked, excerpt=bool(query) or offset is not None)
         if not result:
             return failure("OCR_DOCUMENT_NOT_FOUND")
         fields = args.get("fields") or ([] if query else OCR_FIELDS[:7])
         metadata = bounded_fields(metadata_fields(result), fields)
         missing = [field for field in fields if field not in metadata]
+        if offset is not None:
+            full_text = ocr_text(result)
+            chunk = full_text[offset:offset + 1800]
+            end = offset + len(chunk)
+            return {"ok": True, "document_id": canonical_uuid(document_id), "metadata": metadata,
+                    "missing_fields": missing, "text": chunk, "text_offset": offset,
+                    "text_char_count": len(full_text), "next_text_offset": end if end < len(full_text) else None}
         if query:
             full_text = ocr_text(result)
             terms = re.findall(r"[^\s,.;:!?।]+", query.casefold())[:8]
