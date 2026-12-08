@@ -680,125 +680,33 @@ Run the complete chatbot test suite from its checkout:
 
 ## Original OCR PDFs in chat history
 
-The OCR service writes existing `file_upload` and `ocr_result` messages when
-OCR succeeds. Its independent background worker uploads the original bytes as
-`application/pdf` to a private Vercel Blob store and updates
-`Igwa.ocr_documents.original_file`. The worker can publish its first state
-after chat history becomes visible.
+`GET /python/chat/conversations/{conversation_id}/messages?format=raw` exposes
+the original PDF in `data.messages[].data` on OCR `file_upload` messages.
+The default Flutter response exposes the same fields in
+`data.turns[].response.data` on the corresponding OCR turn.
 
-`GET /python/chat/conversations/{conversation_id}/messages` returns the PDF
-fields in `data.messages[].data` of OCR `file_upload` messages when using
-`?format=raw`. The default Flutter response exposes the same fields in
-`data.turns[].response.data` on the corresponding OCR turn. Raw history
-enriches the selected page. Flutter continues to return its existing turn list.
+After verifying conversation ownership, history batches the
+`references.ocr_document_id` values and reads the matching metadata from
+`Igwa.ocr_documents`, scoped to the authenticated user and conversation.
+When `original_file.upload_status` is `completed`, history returns the stored
+HTTPS URL from `original_file.storage_url`. The lookup projects only PDF
+metadata and uses the existing MongoDB connection.
 
-### MongoDB mapping
-
-| Stored field | History use |
-| --- | --- |
-| `messages.references.ocr_document_id` | Matches the string `ocr_documents.document_id`. |
-| `ocr_documents.user_id`, `conversation_id`, `deleted_at` | Independently scope the lookup to the authenticated user, the owned conversation and active records. |
-| `messages.data.filename` | Preserves the filename in raw history. Flutter retains its existing file list and OCR filename. |
-| `original_file.filename` | Filename recorded by the OCR worker. |
-| `original_file.storage_provider` | Must be `vercel_blob`. |
-| `original_file.storage_store_id`, `storage_key` | Must match the configured private store and the worker's exact `ocr-documents/<user_id>/<document_id>/original.pdf` path. |
-| `original_file.upload_status` | Determines whether the PDF can be signed. |
-| `original_file.content_type`, `file_size` | Returns `application/pdf` and the size in bytes when present. |
-
-The metadata lookup uses one projected query for distinct references and reuses
-the existing unique `document_id_1` index. Chat history reads neither OCR text
-nor PDF bytes for this lookup and makes no OCR API request. Flutter continues
-to return its existing OCR response data.
-
-### Response and frontend integration
-
-Completed upload, raw message `data` excerpt. The example URL is illustrative.
+Completed upload, raw message `data` excerpt:
 
 ```json
 {
   "filename": "FIR.pdf",
-  "file_url": "https://example.private.blob.vercel-storage.com/ocr-documents/OWNER/DOCUMENT/original.pdf?vercel-blob-delegation=EXAMPLE&vercel-blob-signature=EXAMPLE&vercel-blob-valid-until=1796726100000",
+  "file_url": "https://example.public.blob.vercel-storage.com/ocr-documents/OWNER/DOCUMENT/original.pdf",
   "file_upload_status": "completed",
-  "content_type": "application/pdf",
-  "file_size": 245678,
-  "file_url_expires_at": "2026-12-08T10:35:00Z"
-}
-```
-
-Pending upload, raw message `data` excerpt.
-
-```json
-{
-  "filename": "FIR.pdf",
-  "file_url": null,
-  "file_upload_status": "pending",
   "content_type": "application/pdf",
   "file_size": 245678,
   "file_url_expires_at": null
 }
 ```
 
-Show **Open PDF** when `file_url` is present. Open the URL as supplied using a
-browser navigation or PDF viewer that can start with GET. The request goes
-directly to Vercel Blob. Keep the query string intact and omit IGWA
-authorization headers. Refresh the same history page after expiry or to check
-on `pending` or `uploading` files. Use `file_url_expires_at` as the UTC
-expiration timestamp. Treat a null URL as unavailable for viewing. `failed`
-reports a failed storage upload and `unavailable` covers missing or unauthorized
-metadata and signing failures. A signing failure leaves the stored status
-intact. PDFs may briefly show as unavailable before the worker publishes its
-first state.
-
-### Production configuration
-
-- Install Node.js 20 or later where the chatbot process can launch it. Install
-  the locked SDK at build time with
-  `npm ci --prefix backend/blob_signer --omit=dev`.
-- Set `OCR_ORIGINAL_BLOB_TOKEN` in the chatbot server's secret environment to a
-  read-write token for the dedicated private OCR store. This reuses the OCR
-  worker's setting name. Vercel documents a store read-write token for static
-  delegation issuance and also supports OIDC in a linked Vercel project.
-  This integration uses the current OCR store's static credential.
-  [Vercel signed URL authentication](https://vercel.com/docs/vercel-blob/vercel-signed-urls#issuesignedtoken)
-- Set `OCR_PDF_URL_TTL_SECONDS` only to override the 900-second default. The
-  chatbot accepts 1 to 86,400 seconds. Use the shared MongoDB connection
-  already configured for the chatbot and allow HTTPS egress to Vercel's Blob
-  control API.
-
-The official `@vercel/blob` SDK obtains a GET-only delegation for the exact
-pathname and creates a new signed private URL locally on each history fetch.
-A bounded in-memory cache reuses the exact-object delegation for about two
-minutes at a given URL TTL. At most two signing batches run concurrently per
-chatbot process, with up to eight delegation calls per batch. The metadata
-lookup has a 250 ms budget, delegation issuance has a 900 ms batch deadline,
-and a stalled signer is retired after a 1.6-second response timeout.
-Overloaded or failed signing yields an unavailable link. History responses
-use `Cache-Control: private, no-store`. A signed URL is a bearer link until
-its expiry. Keep it out of logs, analytics and persistent client storage.
-[Vercel signed GET documentation](https://vercel.com/docs/vercel-blob/vercel-signed-urls#get---get-a-blob)
-
-For deployment acceptance, use a known original PDF in the private OCR store.
-Open the signed URL in the browser and verify a GET returns the original file
-with `Content-Type: application/pdf` and inline disposition. Confirm your
-viewer can read it, including range reads if it uses them. Open the URL after
-expiry in a fresh session, then refresh history and verify that the new URL
-works. Vercel documents inline browser display for PDF content types.
-The local SDK test uses a mocked Blob control plane. Live access, response
-headers and expiry enforcement require a configured private store credential.
-[Vercel Blob content disposition](https://vercel.com/docs/vercel-blob/public-storage#accessing-public-blobs)
-
-### Local latency measurement
-
-Measured 40 paired requests per scenario through FastAPI's test client with
-in-memory MongoDB and mock Vercel delegation responses. The baseline used the
-pre-change raw history service. The signer process was warmed before sampling.
-A cold delegation means a cache miss in an already-running signer. Production
-database and Vercel network round trips, plus first process startup, are
-outside these measurements.
-
-| Raw page with three rows | Before p50 / p95 | After p50 / p95 |
-| --- | --- | --- |
-| Plain chat | 5.81 / 11.10 ms | 5.78 / 11.50 ms |
-| Pending PDFs | 5.27 / 8.88 ms | 5.62 / 9.36 ms |
-| Completed PDFs, cold delegations | 4.53 / 6.42 ms | 8.41 / 11.45 ms |
-| Completed PDFs, warm delegations | 3.25 / 5.17 ms | 5.16 / 8.16 ms |
+Show **Open PDF** when `file_url` is present and open the stored URL directly.
+For `pending`, `uploading`, `failed`, or `unavailable`, `file_url` is null.
+Missing metadata in older conversations is reported as `unavailable`. The
+existing `file_url_expires_at` field is null for stored URLs. History responses
+use `Cache-Control: private, no-store`.
