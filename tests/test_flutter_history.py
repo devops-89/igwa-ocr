@@ -96,7 +96,12 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
     item = detail["turns"][4]["response"]["evidence"][0]
     assert item["url"] == evidence_url
     assert "localPath" not in item and "blobUrl" not in item
-    assert hc.get(f"{ROOT}/{cid}/messge", headers=hc.alice).json() == response.json()
+    assert detail["turns"][0]["request"]["files"] == [
+        {"file_name": "FIR.pdf", "file_url": None, "content_type": "application/pdf"},
+    ]
+    legacy = hc.get(f"{ROOT}/{cid}/messge", headers=hc.alice).json()["data"]
+    assert legacy["turns"][0]["request"]["files"] == ["FIR.pdf"]
+    assert legacy["turns"][1:] == detail["turns"][1:]
     assert hc.get(f"{ROOT}/{cid}/messages", headers=hc.bob).status_code == 404
     assert hc.get(ROOT, headers=hc.bob).json()["data"] == []
     raw = hc.get(f"{ROOT}/{cid}/messages", params={"format": "raw"}, headers=hc.alice).json()["data"]

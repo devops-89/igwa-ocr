@@ -41,7 +41,7 @@ def _stored_url(value):
     return None
 
 
-def pdf_fields(owner, conversation_id, references):
+def pdf_fields(owner, conversation_id, references, *, include_stored_content_type=False):
     fields = {
         doc_id: dict(file_upload_status="unavailable", file_url=None, content_type=None,
                      file_size=None, file_url_expires_at=None)
@@ -68,8 +68,9 @@ def pdf_fields(owner, conversation_id, references):
         size = original.get("file_size")
         if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
             data["file_size"] = size
-        if original.get("content_type") == "application/pdf":
-            data["content_type"] = "application/pdf"
+        content_type = original.get("content_type")
+        if isinstance(content_type, str) and (include_stored_content_type or content_type == "application/pdf"):
+            data["content_type"] = content_type
         state = original.get("upload_status")
         if state in ("pending", "uploading", "failed"):
             data["file_upload_status"] = state

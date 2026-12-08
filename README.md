@@ -682,8 +682,10 @@ Run the complete chatbot test suite from its checkout:
 
 `GET /python/chat/conversations/{conversation_id}/messages?format=raw` exposes
 the original PDF in `data.messages[].data` on OCR `file_upload` messages.
-The default Flutter response exposes the same fields in
-`data.turns[].response.data` on the corresponding OCR turn.
+The default Flutter response exposes attachments in `data.turns[].request.files`
+on the corresponding OCR turn. Each attachment has `file_name`, `file_url`, and
+`content_type`. Older PDF attachments without a stored MIME type use
+`application/pdf`.
 
 After verifying conversation ownership, history batches the
 `references.ocr_document_id` values and reads the matching metadata from

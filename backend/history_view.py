@@ -71,6 +71,29 @@ def _localized(value):
     return value
 
 
+def _ocr_files(files, upload, response):
+    upload = upload or {}
+    document_id = response["document_id"]
+    upload_id = pdf_reference(upload)
+    primary_id = document_id if upload_id in (None, document_id) else None
+    filename = (upload.get("data") or {}).get("filename")
+    if upload_id == document_id and filename and (not files or (len(files) == 1 and isinstance(files[0], str))):
+        files = [filename]
+
+    entries = []
+    for file in files:
+        if isinstance(file, dict):
+            name = file.get("file_name") or file.get("filename")
+            reference = file.get("ocr_document_id") or file.get("document_id")
+        else:
+            name = file
+            # A legacy list of names has no per-file IDs. A single file can use the paired result ID.
+            reference = primary_id if len(files) == 1 else None
+        if isinstance(name, str) and name:
+            entries.append((name, reference if isinstance(reference, str) else None))
+    return entries
+
+
 def _public_blob_url(value):
     if not isinstance(value, str):
         return None
@@ -211,13 +234,27 @@ class HistoryView:
                 if turn:
                     turns.append(turn)
                     if original_pdfs and turn["action"] == "ocr":
-                        reference = pdf_reference(previous or {})
-                        if reference == turn["response"]["document_id"]:
-                            uploads.append((turn["response"], reference))
+                        response = turn["response"]
+                        files = _ocr_files(turn["request"]["files"], previous, response)
+                        uploads.append((turn["request"], files))
+                        data = {
+                            key: value for key, value in (message.get("data") or {}).items()
+                            if key not in {"file_upload_status", "file_url", "content_type",
+                                           "file_size", "file_url_expires_at"}
+                        }
+                        if data:
+                            response["data"] = data
         if uploads:
-            originals = pdf_fields(self.owner, doc["_id"], (ref for _, ref in uploads))
-            for response, reference in uploads:
-                response["data"] = {**(response.get("data") or {}), **originals[reference]}
+            originals = pdf_fields(self.owner, doc["_id"],
+                                   (ref for _, files in uploads for _, ref in files),
+                                   include_stored_content_type=True)
+            for request, files in uploads:
+                request["files"] = [
+                    {"file_name": name, "file_url": originals.get(ref, {}).get("file_url"),
+                     "content_type": originals.get(ref, {}).get("content_type") or
+                     ("application/pdf" if name.lower().endswith(".pdf") else None)}
+                    for name, ref in files
+                ]
         summary = self.summary(doc, self.repo.message_count(self.owner, doc["_id"]), case, diary)
         return {
             **summary, "id": summary["conversation_id"], "diary_id": str(diary["_id"]) if diary else None,

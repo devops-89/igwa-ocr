@@ -116,15 +116,78 @@ def test_unavailable_or_incomplete_history(hc, history, state):
     assert hc.get(url, params={"format": "raw"}, headers=hc.bob).status_code == 404
 
 
-def test_default_flutter_turn_and_legacy_alias(hc, history):
+def test_default_flutter_turn_and_legacy_alias(hc, mongo, history):
     url, upload = history
-    upload(result=True)
+    ref = upload(result=True)
+    mongo.messages.update_one({"role": "user"}, {"$set": {"data.filename": "Original.pdf"}})
+    mongo.ocr_documents.update_one({"document_id": ref}, {"$unset": {"original_file.content_type": ""}})
     detail = hc.get(url, headers=hc.alice).json()["data"]
     turn = detail["turns"][0]
-    assert turn["request"]["files"] == ["FIR.pdf"]
-    assert turn["response"]["data"]["file_url"]
+    assert turn["request"]["files"] == [{
+        "file_name": "Original.pdf", "file_url": f"{BLOB_BASE}/{ref}/original.pdf",
+        "content_type": "application/pdf",
+    }]
+    assert "data" not in turn["response"]
     legacy = hc.get(url.removesuffix("messages") + "messge", headers=hc.alice).json()["data"]
     assert "data" not in legacy["turns"][0]["response"]
+    assert legacy["turns"][0]["request"]["files"] == ["FIR.pdf"]
+
+
+def test_flutter_multiple_uploads_use_document_ids_in_one_batch(hc, mongo, history, monkeypatch):
+    url, upload = history
+    first = upload()
+    second = upload("pending")
+    foreign = upload(record_owner=str(hc.users["bob"]))
+    primary = upload("legacy", result=True)
+    mongo.messages.update_one({"request_id": "upload/4", "role": "user"}, {"$set": {
+        "data.files": [{"filename": "FIR.pdf", "ocr_document_id": ref}
+                       for ref in (first, second, foreign, primary)],
+    }})
+    mongo.messages.update_one({"role": "assistant"}, {"$set": {"data": {
+        "file_upload_status": "completed", "file_url": "stale", "content_type": "application/pdf",
+        "file_size": 425, "file_url_expires_at": None, "existing": "preserved",
+    }}})
+    mongo.ocr_documents.update_one({"document_id": second}, {"$set": {
+        "original_file.content_type": "application/octet-stream",
+    }})
+    calls = []
+    find = mongo.ocr_documents.find
+
+    def observe(scope, *args, **kwargs):
+        if isinstance(scope["document_id"], dict):
+            calls.append(scope)
+        return find(scope, *args, **kwargs)
+
+    monkeypatch.setattr(mongo.ocr_documents, "find", observe)
+    turn, = hc.get(url, headers=hc.alice).json()["data"]["turns"]
+    assert turn["request"]["files"] == [
+        {"file_name": "FIR.pdf", "file_url": f"{BLOB_BASE}/{first}/original.pdf", "content_type": "application/pdf"},
+        {"file_name": "FIR.pdf", "file_url": None, "content_type": "application/octet-stream"},
+        {"file_name": "FIR.pdf", "file_url": None, "content_type": "application/pdf"},
+        {"file_name": "FIR.pdf", "file_url": None, "content_type": "application/pdf"},
+    ]
+    assert turn["response"]["data"] == {"existing": "preserved"}
+    assert len(calls) == 1 and calls[0]["document_id"]["$in"] == [first, second, foreign, primary]
+
+
+def test_flutter_empty_files(hc, mongo, history):
+    url, upload = history
+    ref = upload(result=True)
+    mongo.ocr_documents.update_one({"document_id": ref}, {"$unset": {"filename": ""}})
+    mongo.messages.update_one({"role": "user"}, {"$unset": {"data.filename": ""}})
+    turn, = hc.get(url, headers=hc.alice).json()["data"]["turns"]
+    assert turn["request"]["files"] == []
+
+
+def test_flutter_legacy_filenames_are_preserved_without_guessing_document_ids(hc, mongo, history):
+    url, upload = history
+    upload(result=True)
+    mongo.messages.update_one({"role": "user"}, {"$set": {"data.files": ["FIR.pdf", "FIR.pdf"]}})
+    turn, = hc.get(url, headers=hc.alice).json()["data"]["turns"]
+    assert turn["request"]["files"] == [
+        {"file_name": "FIR.pdf", "file_url": None, "content_type": "application/pdf"},
+        {"file_name": "FIR.pdf", "file_url": None, "content_type": "application/pdf"},
+    ]
 
 
 @pytest.mark.parametrize("failure", ["missing-url", "malformed-url", "non-string-url", "mongo"])
