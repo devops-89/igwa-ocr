@@ -47,7 +47,7 @@ class GeminiLiveService:
         s = self.settings
         config = types.LiveConnectConfig(
             response_modalities=["AUDIO"],
-            system_instruction=PROMPT + f" Initial user language preference: {language}. Follow later language changes.",
+            system_instruction=f"{PROMPT.rstrip()}\n\nInitial user language preference: {language}. Follow later language changes.",
             speech_config={"voice_config": {"prebuilt_voice_config": {"voice_name": s.gemini_voice}}},
             realtime_input_config={"automatic_activity_detection": {"disabled": False},
                                    "activity_handling": "START_OF_ACTIVITY_INTERRUPTS"},
