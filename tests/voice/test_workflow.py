@@ -236,7 +236,12 @@ def flow(voice, mongo, monkeypatch):
     return user, cid, case, other, doc, foreign, state, requests, events, build
 
 
-def test_upload_fir_diary_progress_and_confirmed_lock(flow):
+@pytest.mark.parametrize("progress", [
+    "Fixture progress",
+    "गवाह के बयान दर्ज कइल गइल।",
+    "সাক্ষীর বক্তব্য নথিভুক্ত করা হয়েছে।",
+])
+def test_upload_fir_diary_progress_and_confirmed_lock(flow, progress):
     user, cid, case, other, doc, foreign, state, requests, events, build = flow
     orchestration, tool = build()
 
@@ -265,9 +270,9 @@ def test_upload_fir_diary_progress_and_confirmed_lock(flow):
             return result
 
         assert (await approve("5", "generate_case_diary", {}))["case_id"] == case
-        result = await approve("6", "add_case_progress", {"progress": "Fixture progress"})
+        result = await approve("6", "add_case_progress", {"progress": progress})
         assert result["entry_id"]
-        duplicate = await approve("7", "add_case_progress", {"progress": "Fixture  progress"})
+        duplicate = await approve("7", "add_case_progress", {"progress": progress.replace(" ", "  ")})
         assert duplicate["entry_id"] == result["entry_id"] and duplicate["duplicate"]
         assert len(requests) == 2
 

@@ -13,7 +13,7 @@ class Start(Control):
     request_id: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")] | None = None
     fir_upload_expected: bool = False
     csrf_token: Annotated[str, Field(max_length=1024)] | None = None
-    language: Literal["auto", "en", "hi", "hinglish"] = "auto"
+    language: Literal["auto", "en", "hi", "hinglish", "bho", "bn"] = "auto"
     extended_events: bool = False
 
 

@@ -4,7 +4,6 @@ import asyncio
 import json
 import re
 from urllib.parse import unquote, urlsplit
-
 import httpx
 from anyio.to_thread import run_sync
 from bson import ObjectId
@@ -12,7 +11,6 @@ from fastapi import APIRouter, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.requests import ClientDisconnect
 from starlette.datastructures import UploadFile
-
 from backend import auth
 from backend.config import get_settings as chatbot_settings
 from backend.resource_access import authorize_references

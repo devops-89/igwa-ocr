@@ -23,11 +23,13 @@ class FakeLive:
         self.settings = settings
         self.audio = asyncio.Queue()
         self.failure = None
+        self.transcripts = None
 
     @asynccontextmanager
     async def connect(self, language, handle, *, context=None):
         if self.failure:
             raise self.failure
+        self.language = language
         self.context = context
         yield self
 
@@ -38,9 +40,12 @@ class FakeLive:
         while True:
             audio = await self.audio.get()
             interrupted = audio[0] != 0
+            user_text, assistant_text = next(self.transcripts) if self.transcripts is not None else (
+                "Explain Section 302 of the IPC.", "Earlier voice answer.",
+            )
             yield types.LiveServerMessage(server_content=types.LiveServerContent(
-                input_transcription=types.Transcription(text="Explain Section 302 of the IPC.", finished=True),
-                output_transcription=types.Transcription(text="Earlier voice answer.", finished=not interrupted),
+                input_transcription=types.Transcription(text=user_text, finished=True),
+                output_transcription=types.Transcription(text=assistant_text, finished=not interrupted),
                 model_turn=types.Content(parts=[types.Part(inline_data=types.Blob(
                     mime_type="audio/pcm;rate=24000", data=b"\0\0",
                 ))]),
@@ -155,6 +160,33 @@ def test_conversation_validation_and_isolation(voice, mongo):
         assert socket.receive_json()["code"] == "conversation_not_found"
     assert len(instances) == 2 and mongo.conversations.count_documents({}) == 2
     assert not client.app.state.voice_sessions.sessions
+
+
+@pytest.mark.parametrize("language", ["bho", "bn"])
+def test_switched_transcripts_share_one_voice_session(voice, mongo, language):
+    client, instances = voice
+    turns = {
+        "bho": ("एफआईआर 42/2025 के बारे में भोजपुरी में बताईं।", "एफआईआर नंबर 42/2025 बा।"),
+        "bn": ("এবার বাংলায় বলুন।", "এফআইআর নম্বর 42/2025।"),
+    }
+    other_language = "bn" if language == "bho" else "bho"
+    expected = [turns[language], turns[other_language]]
+    with client.websocket_connect(LIVE, headers=client.alice) as socket:
+        socket.send_json({"type": "session.start", "language": language})
+        cid = receive_until(socket, "session.started")["conversation_id"]
+        assert instances[0].language == language
+        instances[0].transcripts = iter(expected)
+        for sequence in (1, 3):
+            socket.send_bytes(bytes(640))
+            assert receive_until(socket, "history.saved")["sequence_number"] == sequence
+            assert receive_until(socket, "history.saved")["sequence_number"] == sequence + 1
+        socket.send_json({"type": "session.end"})
+
+    assert len(instances) == 1
+    rows = list(mongo.messages.find({"source": "voice"}).sort("sequence_number", 1))
+    assert [m["role"] for m in rows] == ["user", "assistant"] * 2
+    assert [m["content"] for m in rows] == [line for turn in expected for line in turn]
+    assert mongo.conversations.find_one({"_id": ObjectId(cid)})["message_count"] == 4
 
 
 def test_text_voice_and_text_share_history(voice, mongo):

@@ -149,12 +149,13 @@ def test_cancelled_native_call_is_removed_before_provider_write():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("language", ["auto", "bho", "bn"])
 @pytest.mark.parametrize(("outcome", "code"), [
     ("ready", "READY"), ("bad_ocr", "OCR_FAILED"), ("http_failure", "UPLOAD_ERROR"),
     ("cancel_picker", "CANCELLED"), ("cancel_processing", "CANCELLED"),
     ("ocr_timeout", "OCR_TIMEOUT"), ("picker_timeout", "FIR_UPLOAD_TIMEOUT"),
 ])
-def test_native_fir_upload_lifecycle(voice, monkeypatch, mongo, outcome, code):
+def test_native_fir_upload_lifecycle(voice, monkeypatch, mongo, outcome, code, language):
     client, _ = voice
     monkeypatch.setenv("VOICE_ENABLE_REAL_READ_TOOLS", "true")
     if outcome == "ocr_timeout":
@@ -249,7 +250,7 @@ def test_native_fir_upload_lifecycle(voice, monkeypatch, mongo, outcome, code):
     monkeypatch.setattr(routes, "GeminiLiveService", Provider)
     monkeypatch.setattr(workflow.api_client, "request", request)
     with client.websocket_connect(LIVE, headers=client.alice) as socket:
-        socket.send_json({"type": "session.start"})
+        socket.send_json({"type": "session.start", "language": language})
         started = expect(socket, "session.started")
         cid = started["conversation_id"]
         assert expect(socket, "upload_required")["conversation_id"] == cid

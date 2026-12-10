@@ -428,7 +428,7 @@ async def main(token, conversation_id, language, sd, *, fir_pdf=None, confirm_wr
 def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--conversation-id", help="Continue this conversation. Omit to start a new one.")
-    parser.add_argument("--language", choices=("auto", "en", "hi", "hinglish"), default="auto")
+    parser.add_argument("--language", choices=("auto", "en", "hi", "hinglish", "bho", "bn"), default="auto")
     parser.add_argument("--fir-pdf", type=Path, help="Upload this PDF when IGWA requests an FIR.")
     parser.add_argument("--confirm-writes", action="store_true", help="Enable interactive write confirmations.")
     parser.add_argument("--debug", action="store_true", help="Log upload and tool diagnostics without transcript text.")

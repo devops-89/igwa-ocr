@@ -22,7 +22,14 @@
       <label for="conversation">Conversation ID (optional)</label>
       <input id="conversation" maxlength="24" autocomplete="off" spellcheck="false">
       <label for="language">Language</label>
-      <select id="language"><option value="auto">Auto</option><option value="en">English</option><option value="hi">Hindi</option><option value="hinglish">Hinglish</option></select>
+      <select id="language">
+        <option value="auto">Auto</option>
+        <option value="en">English</option>
+        <option value="hi">Hindi</option>
+        <option value="hinglish">Hinglish</option>
+        <option value="bho">Bhojpuri</option>
+        <option value="bn">Bengali</option>
+      </select>
       <label class="check"><input id="writes" type="checkbox"> Allow reviewed Diary writes for this connection</label>
       <div class="row"><button id="connect" class="primary">Connect</button><button id="disconnect" disabled>Disconnect</button><button id="new">New conversation</button></div>
       <p>Active conversation <output id="active-id">None</output></p>

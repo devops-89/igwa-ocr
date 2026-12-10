@@ -18,6 +18,14 @@ from backend.voice.exceptions import VoiceError
 from backend.voice.logger import log
 
 PROMPT = (ROOT / "prompts/system_prompt.txt").read_text(encoding="utf-8")
+LANGUAGE_PREFERENCES = {
+    "auto": "detect from the user's speech",
+    "en": "English",
+    "hi": "Hindi",
+    "hinglish": "Hinglish",
+    "bho": "Bhojpuri",
+    "bn": "Bengali",
+}
 NETWORK_ERRORS = (ConnectionClosed, InvalidHandshake, OSError, TimeoutError, errors.APIError)
 
 
@@ -45,9 +53,10 @@ class GeminiLiveService:
 
     def configuration(self, language: str, handle: str | None, *, initial_history=False) -> types.LiveConnectConfig:
         s = self.settings
+        preference = LANGUAGE_PREFERENCES.get(language, LANGUAGE_PREFERENCES["auto"])
         config = types.LiveConnectConfig(
             response_modalities=["AUDIO"],
-            system_instruction=f"{PROMPT.rstrip()}\n\nInitial user language preference: {language}. Follow later language changes.",
+            system_instruction=f"{PROMPT.rstrip()}\n\nInitial user language preference: {preference}. Follow later language changes.",
             speech_config={"voice_config": {"prebuilt_voice_config": {"voice_name": s.gemini_voice}}},
             realtime_input_config={"automatic_activity_detection": {"disabled": False},
                                    "activity_handling": "START_OF_ACTIVITY_INTERRUPTS"},

@@ -47,11 +47,13 @@ socket.listen(
 socket.add(jsonEncode({
   'type': 'session.start',
   'conversation_id': existingConversationId, // null for a new conversation
-  'language': 'hinglish', // auto, en, hi, hinglish
+  'language': 'hinglish', // auto, en, hi, hinglish, bho, bn
   'request_id': startRequestId, // optional, stable for retries of this start
   'extended_events': true,
 }));
 ```
+
+The `language` field sets the initial reply preference. Users can switch by speaking a different language or asking for one on the active socket. Keep the current conversation ID and pending workflow controls when they switch.
 
 Wait for `session.started` before streaming microphone frames. Store its `conversation_id` as the active conversation and read `input_rate`, `output_rate`, `chunk_ms`, `workflow_enabled`, and `workflow_writes`. The last two flags are the source of truth for enabling workflow and write controls in this session. The app does not send an `allow_writes` field on the public socket.
 
@@ -229,7 +231,7 @@ Every JSON message is an object with a string `type`. Request fields are closed.
 
 | Client type | Fields beyond `type` |
 | --- | --- |
-| `session.start` | Optional `conversation_id: string/null`, `request_id: string/null` (1–64 letters, digits, underscores or hyphens), `csrf_token: string/null` (max 1,024 characters), `language: "auto"/"en"/"hi"/"hinglish"`, `extended_events: bool` and legacy `fir_upload_expected: bool`. Defaults are null, `auto` and false respectively. |
+| `session.start` | Optional `conversation_id: string/null`, `request_id: string/null` (1–64 letters, digits, underscores or hyphens), `csrf_token: string/null` (max 1,024 characters), `language: "auto"/"en"/"hi"/"hinglish"/"bho"/"bn"`, `extended_events: bool` and legacy `fir_upload_expected: bool`. Defaults are null, `auto` and false respectively. |
 | `message.send` | Required `text: string` (1–3,000 characters). Optional `text_attachment: string/null` (1–4,000 characters) and `image: object/null` with `mime_type: "image/jpeg"` and `data: string` (standard Base64, up to 54,616 characters, no data URL prefix). Text fields must contain non-whitespace and exclude NUL. |
 | `ocr.attach` | Required `conversation_id: string` (24 hex characters), `document_ids: string[]` (0–5 UUIDs). |
 | `microphone.mute`, `microphone.unmute`, `audio.stream_end`, `session.end`, `fir.upload.request` | None. |

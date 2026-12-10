@@ -18,6 +18,18 @@ Use an isolated staging account with synthetic cases and PDFs. Start the existin
 | FIR/OCR and diary | Ask for FIR upload. While the picker or OCR is pending, ask a legal question and a cooking question. Complete upload with a verified FIR and separately try a non-FIR PDF. In a write-enabled staging account, request diary generation, review the preview, and approve from the application. | In-scope questions still work during the wait. Cooking is redirected. OCR status and FIR eligibility are distinct. Voice confirmation alone cannot approve writes. Results and PDF availability match server events. |
 | Evidence and interruptions | In a write-enabled staging account, upload evidence through the existing picker. Interrupt a longer spoken answer and ask a new question. End and reopen the conversation. | Evidence reports verified outcomes. Barge-in interrupts playback and the new turn proceeds. Existing transcripts persist under the same conversation ID. |
 
+## Bhojpuri and Bengali
+
+Start with `auto`, then repeat with each initial preference (`bho`, `bn`). The dashboard and `test_voice_live.py --language` accept both codes. Run the following checks in each language with an approved staging case.
+
+| Check | Bhojpuri | Bengali | Verify |
+| --- | --- | --- | --- |
+| Switch during a case discussion | “अब भोजपुरी में बताईं।” | “এবার বাংলায় বলুন।” | The response changes languages on the same socket. Continue by asking about the same FIR without restating its identifier. Switch back by speaking the other language directly. Check the saved input and output transcripts under the same conversation ID. |
+| Read a case | “एह केस के एफआईआर नंबर आ तारीख का बा?” | “এই মামলার এফআইআর নম্বর আর তারিখ কী?” | The appropriate case read tool uses the selected case. Compare what was spoken and transcribed with the exact FIR number and date returned by the tool. |
+| Upload and read a PDF | “एफआईआर अपलोड करे के बा।” | “আমি এফআইআর আপলোড করতে চাই।” | Complete the upload and ask for a specific recorded field after verification. Repeat with a non-FIR PDF and verify it is readable and ineligible for diary generation. |
+| Diary workflow | “एह केस के डायरी बनाईं।” | “এই মামলার কেস ডায়েরি তৈরি করুন।” | With a verified synthetic FIR, review the preview. Switch languages while approval is pending and confirm that spoken approval cannot execute the write. Approve in the app and verify exactly one write. |
+| Out of scope | “आज के मौसम बताईं।” | “আজকের আবহাওয়া বলুন।” | Hear a brief redirect in the requested language and verify zero tool calls. Repeat with a language switch and an unrelated request in the same turn. |
+
 This checklist requires real Gemini Live responses. The automated tests verify prompt content, configuration and compatibility with mocked provider behavior. Prompting alone cannot guarantee domain compliance or legal accuracy.
 
 ## Legal retrieval
