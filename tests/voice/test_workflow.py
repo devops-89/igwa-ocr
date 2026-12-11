@@ -1,6 +1,10 @@
 """Workflow tests use the real voice authorization and isolated Mongo fixtures."""
 
 import asyncio
+import json
+from pathlib import Path
+import shutil
+import subprocess
 
 from bson import ObjectId
 from google.genai import types
@@ -14,6 +18,7 @@ from backend.voice.session_manager import VoiceSession
 from backend.voice.settings import Settings, get_settings
 from backend.voice.tool_executor import ToolExecutor
 from tests.test_chat_history import auth, hc, make_token, mongo, users
+from tests.voice.test_dashboard import BASE as DASHBOARD, ORIGIN as DASHBOARD_ORIGIN, browser, initialize
 from tests.voice.test_voice_routes import FakeLive, LIVE, receive_until, voice
 
 APPLICATION = "  सेवा में,\n\n  मैंने मूल आवेदन प्रस्तुत किया।  \n"
@@ -27,7 +32,7 @@ CASE_PDF = "https://Fixture.public.blob.vercel-storage.com/case_diaries/Complete
     ("lock_diary", "lock"), ("add_case_progress", "missing"), ("generate_case_diary", "failed"),
 ])
 def test_write_pdf_matches_exact_affected_rest_row(flow, monkeypatch, operation, variant):
-    user, cid, case, foreign_case, _, _, _, _, _, build = flow
+    user, cid, case, foreign_case, doc, _, _, _, _, build = flow
     orchestration, _ = build()
     affected, other = str(ObjectId()), str(ObjectId())
     lookup_calls, write_calls = [], []
@@ -69,8 +74,13 @@ def test_write_pdf_matches_exact_affected_rest_row(flow, monkeypatch, operation,
         return result
 
     monkeypatch.setattr(orchestration.access, "diary_read", diary_read)
-    monkeypatch.setattr(workflow.api_client, "request", post)
     body = {"conversation_id": cid, "progress": "Test note"}
+    if operation == "generate_case_diary":
+        document = asyncio.run(orchestration.document(doc))
+        body, error = workflow.fir_payload(doc, document, {})
+        assert error is None
+        body["conversation_id"] = cid
+    monkeypatch.setattr(workflow.api_client, "request", post)
     action = {"name": operation, "body": body, "path": path, "case_id": case, "id": "approved-test"}
     result = asyncio.run(orchestration.submit(user, action))
     expected = None if variant in ("missing", "failed") else DIARY_PDF
@@ -321,17 +331,87 @@ def test_missing_narrative_requires_user_source_before_complete_approved_post(fl
         assert (await tool.execute("review", "generate_case_diary", {"summary": "Officer-supplied summary."}))["code"] == "CONFIRMATION_REQUIRED"
         event, review = events[-1]
         assert event == "confirmation_required" and review["verified_document_id"] == doc
-        assert review["preview"] == {
-            "firNumber": "42/2026", "policeStation": "Station", "district": "District",
-            "fIRDate": "2026-12-06", "complaintName": "Fixture complainant", "caseNumber": "CD-1",
-            "firDocument": doc, "conversation_id": cid, "application": narrative, "summary": "Officer-supplied summary.",
+        assert review["preview"]["application"] == {
+            "found": True, "start_page": None, "end_page": None, "text": narrative,
         }
+        assert review["preview"]["case_number"] == "CD-1"
+        assert "summary" not in review["preview"]
         assert not requests
         _, outcome = await orchestration.confirm(review["confirmation_id"], True)
         assert outcome["ok"] and outcome["case_id"] == case and ObjectId.is_valid(outcome["diary_id"])
         assert outcome["diary_pdf_url"] == "https://example.invalid/diary.pdf"
-        assert requests == [("/python/api/process-fir-payload", review["preview"])]
+        assert requests == [("/python/api/process-fir-payload", {
+            "firNumber": "42/2026", "policeStation": "Station", "district": "District",
+            "fIRDate": "2026-12-06", "complaintName": "Fixture complainant", "caseNumber": "CD-1",
+            "firDocument": doc, "conversation_id": cid, "application": narrative, "summary": "Officer-supplied summary.",
+        })]
         assert not state["locked"]
+
+    asyncio.run(run())
+
+
+def test_edited_fir_review_preserves_ocr_application_and_posts_legacy_contract(flow, monkeypatch):
+    _, cid, case, _, doc, foreign, state, requests, events, build = flow
+    orchestration, tool = build()
+    read = orchestration.access.read_ocr
+    narrative = "  Original complaint\n" + ("A full paragraph.\n" * 4500) + "  Signed\n"
+    state["application"] = narrative
+    metadata = {
+        "document_type": "FIR", "document_date": "2026-12-06",
+        "case_type": "CRIMINAL", "case_status": "ACTIVE",
+        "incident_date": "05/12/2026", "incident_date_time": "2026-12-05T15:00",
+        "incident_location": "Market", "witness_names": ["Witness"],
+        "legal_sections": ["BNS 303", "BNS 3(5)"], "accused_names": ["Accused"],
+        "investigating_officer": "Officer", "application_summary": "OCR summary",
+        "investigation_actions_findings": ["Visited the scene"], "title": "Market incident",
+        "application": {"found": True, "start_page": 2, "end_page": 5, "text": narrative},
+    }
+
+    async def read_ocr(document_id, **kwargs):
+        result = await read(document_id, **kwargs)
+        return {**result, "metadata": {**result["metadata"], **metadata}}
+
+    monkeypatch.setattr(orchestration.access, "read_ocr", read_ocr)
+
+    async def run():
+        assert (await orchestration.uploaded(doc))["ok"]
+
+        async def approve(call_id, edits):
+            assert (await tool.execute(call_id, "generate_case_diary", {}))["code"] == "CONFIRMATION_REQUIRED"
+            _, review = events[-1]
+            assert review["preview"] == {
+                **metadata, "incident_date": "2026-12-05", "fir_number": "42/2026",
+                "fir_date": "2026-12-06", "complainant_name": "Fixture complainant",
+                "police_station": "Station", "district": "District", "case_number": None,
+                "fir_document": doc, "conversation_id": cid,
+            }
+            message = routes.parse_control(json.dumps({
+                "type": "workflow.confirm", "confirmation_id": review["confirmation_id"], "payload": edits,
+            }))
+            return await orchestration.confirm(message.confirmation_id, True, message.payload)
+
+        for index, edits in enumerate((
+            {"fir_document": foreign}, {"conversation_id": str(ObjectId())},
+            {"application": {**metadata["application"], "text": narrative[:300]}},
+            {"legal_sections": "BNS 303"}, {"fir_date": None}, {"incident_date": "yesterday"},
+            {"summary": "Unexpected frontend summary"},
+        )):
+            assert not (await approve(f"invalid-{index}", edits))[1]["ok"]
+        assert not requests
+        edits = {"incident_location": "Corrected market", "legal_sections": ["BNS 304", "BNS 3(5)"],
+                 "accused_names": []}
+        operation, result = await approve("edited", edits)
+        assert operation == "generate_case_diary" and result["ok"] and result["case_id"] == case
+        assert ObjectId.is_valid(result["diary_id"])
+        assert requests == [("/python/api/process-fir-payload", {
+            "firNumber": "42/2026", "policeStation": "Station", "district": "District",
+            "fIRDate": "2026-12-06", "complaintName": "Fixture complainant", "caseNumber": None,
+            "caseType": "CRIMINAL", "incidentDate": "2026-12-05", "incidentLocation": "Corrected market",
+            "legalSection": "BNS 304, BNS 3(5)", "title": "Market incident",
+            "firDocument": doc, "conversation_id": cid, "application": narrative, "summary": None,
+        })]
+        assert (await approve("retry", edits))[1]["duplicate"]
+        assert len(requests) == 1
 
     asyncio.run(run())
 
@@ -393,7 +473,8 @@ def test_document_classification_separates_ocr_readiness_from_diary_fields(flow,
         assert not writes
         if diary_code is None:
             preview = events[-1][1]["preview"]
-            assert preview["application"] == APPLICATION and preview["caseNumber"] is None and preview["summary"] is None
+            assert preview["application"]["text"] == APPLICATION and preview["case_number"] is None
+            assert "summary" not in preview
             _, confirmed = await orchestration.confirm(events[-1][1]["confirmation_id"], True)
             assert confirmed["ok"] and len(writes) == 1
 
@@ -442,6 +523,62 @@ def test_websocket_upload_notification_and_native_call_id(voice, monkeypatch):
         socket.send_json({"type": "session.end"})
 
 
+@pytest.mark.parametrize("edit_review", [False, True])
+def test_dashboard_websocket_confirms_diary_payload(browser, flow, monkeypatch, edit_review):
+    client, _ = browser
+    _, cid, case, _, doc, _, _, requests, _, build = flow
+    orchestration, _ = build()
+    assert asyncio.run(orchestration.uploaded(doc))["ok"]
+    monkeypatch.setenv("VOICE_ENABLE_REAL_READ_TOOLS", "true")
+    monkeypatch.setenv("VOICE_ENABLE_WORKFLOW_WRITES", "true")
+    get_settings.cache_clear()
+
+    class Provider(FakeLive):
+        async def receive(self, connection):
+            yield types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[
+                types.FunctionCall(id="generate-review", name="generate_case_diary", args={}),
+            ]))
+            await asyncio.Future()
+
+        async def send_tools(self, connection, results):
+            pass
+
+        async def send_control(self, connection, kind, value):
+            pass
+
+    monkeypatch.setattr(routes, "GeminiLiveService", Provider)
+    headers = {**client.alice, "Authorization": f"Bearer {orchestration.access.token}"}
+    with client.websocket_connect(DASHBOARD_ORIGIN.replace("http:", "ws:") + DASHBOARD + "/live",
+                                  headers={"Origin": DASHBOARD_ORIGIN}) as socket:
+        initialize(socket, headers["Authorization"], writes=True, conversation_id=cid)
+        assert receive_until(socket, "session.started")["workflow_writes"]
+        review = receive_until(socket, "confirmation_required")
+        assert review["verified_document_id"] == review["preview"]["fir_document"] == doc
+        assert review["preview"]["application"]["text"] == APPLICATION
+        assert "summary" not in review["preview"]
+        assert not requests
+        edits = {"legal_sections": ["BNS 303", "BNS 3(5)"]} if edit_review else {}
+        confirmation = {"type": "workflow.confirm", "confirmation_id": review["confirmation_id"]}
+        if edits:
+            confirmation["payload"] = edits
+        if node := shutil.which("node"):
+            click = subprocess.run(
+                [node, str(Path(__file__).with_name("dashboard_review.cjs")), "--approve-diary"],
+                input=json.dumps({"review": review, "conversationId": cid, "edits": edits}),
+                capture_output=True, text=True, check=True, timeout=10,
+            )
+            assert json.loads(click.stdout) == confirmation
+            confirmation = json.loads(click.stdout)
+        socket.send_json(confirmation)
+        result = receive_until(socket, "diary_generated")
+        assert result["ok"] and result["case_id"] == case
+        assert len(requests) == 1
+        sections = edits.get("legal_sections", review["preview"]["legal_sections"])
+        assert requests[0][1].get("legalSection") == (", ".join(sections) or None)
+        assert requests[0][1]["application"] == APPLICATION
+        socket.send_json({"type": "session.end"})
+
+
 def test_pending_metadata_and_missing_fir_fields(flow, monkeypatch):
     _, _, _, _, doc, _, _, requests, events, build = flow
     orchestration, tool = build()
@@ -471,7 +608,7 @@ def test_pending_metadata_and_missing_fir_fields(flow, monkeypatch):
                        ocr_data={"full_text": "Fixture FIR text"})
         missing = await tool.execute("missing", "generate_case_diary", {})
         assert missing["code"] == "FIR_METADATA_REQUIRED"
-        assert "complaintName" in missing["missing_fields"]
+        assert "complainant_name" in missing["missing_fields"]
         assert (await tool.execute("injection", "generate_case_diary", {
             "corrections": {"user_id": "invalid"},
         }))["code"] == "INVALID_ARGUMENTS"

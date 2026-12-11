@@ -20,6 +20,7 @@ from backend.service import APIError
 from backend.voice import transcript_service
 from backend.voice.attachments import jpeg_bytes
 from backend.voice.diary_result import url_hash, without_pdf_urls
+from backend.voice.function_tools import failure
 from backend.voice.real_tools import READ_TOOLS, RealReads
 from backend.voice.rate_limit import ConnectionLimits, TokenBucket
 from google.genai import types
@@ -303,7 +304,9 @@ class Bridge:
                 except asyncio.QueueFull:
                     self.emit("error", code="WORKFLOW_BUSY", message="The voice workflow is busy.", retryable=True)
             elif isinstance(control, Confirmation) and self.online:
-                operation, result = await self.executor.confirm(control.confirmation_id, control.type == "workflow.confirm")
+                operation, result = (None, failure("CONFIRMATION_INVALID")) if control.payload is not None else (
+                    await self.executor.confirm(control.confirmation_id, control.type == "workflow.confirm")
+                )
                 self.emit("workflow.result", operation=operation, result=result)
                 self.workflow()
                 if operation:
@@ -376,7 +379,7 @@ class Bridge:
                     self.emit("fir.application.result", **result)
                     continue
                 operation, result = await self.orchestrator.confirm(
-                    control.confirmation_id, control.type == "workflow.confirm",
+                    control.confirmation_id, control.type == "workflow.confirm", control.payload,
                 )
                 self.emit("workflow.result", operation=operation, result=result)
                 event = {"generate_case_diary": "diary_generated", "add_case_progress": "progress_added",

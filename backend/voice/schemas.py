@@ -52,7 +52,13 @@ class TextMessage(Control):
 
 class Confirmation(Control):
     type: Literal["workflow.confirm", "workflow.cancel"]
+    payload: dict[str, object] | None = None
     confirmation_id: Annotated[str, Field(min_length=36, max_length=36)]
+
+
+class DiaryConfirmation(Confirmation):
+    type: Literal["workflow.confirm"]
+    payload: dict[str, object]
 
 
 class UploadCompleted(Control):
@@ -91,7 +97,7 @@ class Metric(Control):
     milliseconds: Annotated[float, Field(ge=0, le=10000, allow_inf_nan=False)]
 
 
-LargeClientEvent = TypeAdapter(Annotated[ApplicationProvided | TextMessage, Field(discriminator="type")])
+LargeClientEvent = TypeAdapter(Annotated[ApplicationProvided | TextMessage | DiaryConfirmation, Field(discriminator="type")])
 ClientEvent = TypeAdapter(Annotated[
     Start | Simple | Confirmation | UploadCompleted | UploadFailed | EvidenceCompleted | EvidenceFailed
     | ApplicationProvided | Metric | OcrAttachment | TextMessage,

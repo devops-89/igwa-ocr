@@ -489,7 +489,7 @@ authenticated socket, and PCM and transcription frames keep their existing shape
 | Server ? client | `upload_completed`, `ocr_processing`, `ocr_completed` | Carry `document_id`, `ocr_status`, `metadata_status`, `page_count`, and `text_char_count`. `ocr_completed` also carries `status` and `ready`. |
 | Server ? client | `tool_started`, `tool_completed` | Carry `tool`. Completion includes `ok` and optional `code`. A prepared write has code `CONFIRMATION_REQUIRED`. |
 | Server ? client | `case_selection_required` | Display the verified `cases` and ask the user which case to select. |
-| Server ? client | `confirmation_required` | Render the exact `operation` and `preview`. The `confirmation_id` is socket-local, one-use, and expires after `expires_in_seconds`. |
+| Server ? client | `confirmation_required` | Render the `operation` and `preview`. Diary previews use snake_case and support metadata edits in `workflow.confirm.payload`. The `confirmation_id` is socket-local, one-use, and expires after `expires_in_seconds`. |
 | Client ? server | `workflow.confirm` or `workflow.cancel` | Send the `confirmation_id` only after the user acts on the preview. |
 | Server ? client | `workflow.result`, `diary_generated`, `progress_added`, `diary_locked` | Carry the outcome, relevant IDs and available current PDF URLs. A replay may include `duplicate`. Show `pdf_status` separately from the write outcome. |
 | Server ? client | `error` | `code`, `message`, `retryable`. |

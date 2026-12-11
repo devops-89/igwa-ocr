@@ -156,13 +156,62 @@ The officer can say **Generate a case diary from this FIR**. When writes are ena
 | `operation` | Set the dialog title. Supported write operations include `generate_case_diary`, `add_case_progress`, and `lock_diary`. |
 | `confirmation_id` | Keep in memory for the current socket. Use once, with the same operation shown to the user. |
 | `expires_in_seconds` | Start a countdown when received. Disable approval at expiry. |
-| `verified_document_id` | For generation, ensure it matches `preview.firDocument` and the current verified FIR. |
-| `preview` | For generation, display the exact payload, including `application`, `conversation_id`, FIR fields, and the optional `caseNumber` and `summary`. Preserve the narrative's line breaks and allow scrolling. |
+| `verified_document_id` | For generation, ensure it matches `preview.fir_document` and the current verified FIR. |
+| `preview` | Render the FIR metadata and complete `application.text`, preserving whitespace and line breaks. |
 
-Enable **Approve** only with an active writable session, an unexpired proposal for the same conversation and verified FIR, and a complete generation preview. Require populated `firNumber`, `policeStation`, `district`, `fIRDate`, `complaintName`, `firDocument`, and `application`. Optional `caseNumber` and `summary` can be null. Use only the server's proposal text in the review and send only the confirmation ID when the user acts.
+Enable **Approve** only on an active writable session with an unexpired proposal for the current conversation and verified FIR. Require populated `fir_number`, `police_station`, `district`, `fir_date`, `complainant_name`, `fir_document`, and `application.text`. Unavailable optional scalars are null. The four list fields use empty arrays when no entries are available. The application object follows the OCR schema. For an officer-provided verbatim application, both page fields are null.
 
 ```json
-{"type":"workflow.confirm","confirmation_id":"<server-issued-id>"}
+{
+  "type": "confirmation_required",
+  "operation": "generate_case_diary",
+  "confirmation_id": "c8aff1b5-33be-44a5-a37f-32585615110b",
+  "expires_in_seconds": 90,
+  "verified_document_id": "c6fd99ba-1369-4f2d-89c7-dde1a93252c1",
+  "preview": {
+    "document_type": "FIR",
+    "fir_number": "42/2026",
+    "police_station": "Station",
+    "district": "District",
+    "case_number": null,
+    "document_date": null,
+    "fir_date": "2026-12-06",
+    "case_type": "CRIMINAL",
+    "case_status": null,
+    "incident_date": null,
+    "incident_date_time": null,
+    "incident_location": "Market",
+    "complainant_name": "Example Complainant",
+    "accused_names": [],
+    "witness_names": [],
+    "legal_sections": ["BNS 303"],
+    "investigating_officer": null,
+    "application_summary": null,
+    "investigation_actions_findings": [],
+    "title": null,
+    "application": {
+      "found": true,
+      "start_page": 2,
+      "end_page": 2,
+      "text": "I found my shop door open.\nMy laptop was missing."
+    },
+    "fir_document": "c6fd99ba-1369-4f2d-89c7-dde1a93252c1",
+    "conversation_id": "0123456789abcdef01234567"
+  }
+}
+```
+
+Send the confirmation ID with the edited snake_case fields in `payload`. Omitted fields retain their reviewed values. Send null to clear an optional scalar, or an empty array to clear a list. The server binds `fir_document`, `conversation_id`, and the original application to the proposal. Send metadata edits only so the complete application stays on the server without consuming the 60,000-byte control-message limit. Omit `payload` to approve the proposal as shown or to approve progress or locking.
+
+```json
+{
+  "type": "workflow.confirm",
+  "confirmation_id": "c8aff1b5-33be-44a5-a37f-32585615110b",
+  "payload": {
+    "incident_location": "North Market",
+    "legal_sections": ["BNS 303", "BNS 3(5)"]
+  }
+}
 ```
 
 ```json

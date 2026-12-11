@@ -25,16 +25,22 @@ from backend.voice.function_tools import Arguments, Identifier, Pagination, fail
 from backend.voice.ocr_result import (
     document_classification, fir_classification_error, metadata_fields, ocr_state, ocr_text, ocr_text_ready,
 )
-from backend.voice.real_tools import READ_TOOLS, CaseSelection, Conversation, OCRSelection, ROOT, bounded_fields, canonical_uuid, conversation_ocr_ids, rows, select_fields
+from backend.voice.real_tools import READ_TOOLS, CaseSelection, Conversation, OCRSelection, ROOT, canonical_uuid, conversation_ocr_ids, rows, select_fields
 
 Correction = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
-FIR_FIELDS = {
+DIARY_FIELDS = {
     "fir_number": "firNumber", "police_station": "policeStation", "district": "district",
     "fir_date": "fIRDate", "complainant_name": "complaintName", "case_number": "caseNumber",
     "incident_date": "incidentDate", "incident_location": "incidentLocation", "title": "title",
-    "case_type": "caseType",
+    "case_type": "caseType", "fir_document": "firDocument",
 }
-REQUIRED = ("firNumber", "policeStation", "district", "fIRDate", "complaintName")
+REQUIRED = ("fir_number", "police_station", "district", "fir_date", "complainant_name")
+FIR_FIELDS = (
+    "document_type", "fir_number", "police_station", "district", "case_number", "document_date",
+    "fir_date", "case_type", "case_status", "incident_date", "incident_date_time", "incident_location",
+    "complainant_name", "investigating_officer", "application_summary", "title",
+)
+FIR_LISTS = ("legal_sections", "accused_names", "witness_names", "investigation_actions_findings")
 
 
 class FIRCorrections(Arguments):
@@ -79,10 +85,30 @@ WRITES = {"generate_case_diary", "add_case_progress", "lock_diary"}
 def ocr_application(document):
     application = metadata_fields(document).get("application")
     text = application.get("text") if isinstance(application, dict) and application.get("found") is True else None
-    return text if isinstance(text, str) and text.strip() else None
+    if isinstance(text, str) and text.strip():
+        return {key: application.get(key) for key in ("found", "start_page", "end_page", "text")}
+    return None
 
 
-def fir_payload(document_id, document, corrections, *, supplied_application=None, summary=None):
+def validate_fir_fields(payload):
+    missing = [key for key in REQUIRED if not payload[key]]
+    if missing:
+        return {**failure("FIR_METADATA_REQUIRED"), "missing_fields": missing}
+    for field in ("fir_date", "incident_date"):
+        if payload[field] is None:
+            continue
+        try:
+            value = payload[field].strip()
+            try:
+                payload[field] = date.fromisoformat(value).isoformat()
+            except ValueError:
+                payload[field] = datetime.strptime(value, "%d/%m/%Y").date().isoformat()
+        except ValueError:
+            return {**failure("FIR_METADATA_INVALID"), "invalid_fields": [field]}
+    return None
+
+
+def fir_payload(document_id, document, corrections, *, supplied_application=None):
     """Validate the same required fields for the status indicator and the write preview."""
     state = ocr_state(document)
     if state != "READY":
@@ -92,35 +118,53 @@ def fir_payload(document_id, document, corrections, *, supplied_application=None
     if not canonical_uuid(document_id):
         return None, failure("OCR_DOCUMENT_NOT_FOUND")
     meta = metadata_fields(document)
-    payload = {alias: value for key, alias in FIR_FIELDS.items()
-               if isinstance(value := corrections.get(key, meta.get(key)), str) and value.strip()}
-    sections = corrections.get("legal_section") or ", ".join(bounded_fields(meta, ["legal_sections"]).get("legal_sections", []))
-    if sections:
-        payload["legalSection"] = sections
-    accused = corrections.get("accused_names") or bounded_fields(meta, ["accused_names"]).get("accused_names")
-    if accused:
-        payload["accusedPersons"] = accused
-    missing = [key for key in REQUIRED if key not in payload]
-    if missing:
-        return None, {**failure("FIR_METADATA_REQUIRED"), "missing_fields": missing}
-    for field in ("fIRDate", "incidentDate"):
-        if field not in payload:
-            continue
-        try:
-            value = payload[field].strip()
-            try:
-                payload[field] = date.fromisoformat(value).isoformat()
-            except ValueError:
-                payload[field] = datetime.strptime(value, "%d/%m/%Y").date().isoformat()
-        except ValueError:
-            return None, {**failure("FIR_METADATA_INVALID"), "invalid_fields": [field]}
-    narrative = ocr_application(document) or supplied_application
-    if not isinstance(narrative, str) or not narrative.strip():
+    payload = {key: value if isinstance(value := corrections.get(key, meta.get(key)), str) and value.strip() else None
+               for key in FIR_FIELDS}
+    for key in FIR_LISTS:
+        value = corrections.get(key, meta.get(key))
+        payload[key] = [item for item in value if isinstance(item, str) and item.strip()] if isinstance(value, list) else []
+    if sections := corrections.get("legal_section"):
+        payload["legal_sections"] = [section.strip() for section in sections.split(",") if section.strip()]
+    if error := validate_fir_fields(payload):
+        return None, error
+    application = ocr_application(document)
+    if not application and isinstance(supplied_application, str) and supplied_application.strip():
+        application = {"found": True, "start_page": None, "end_page": None, "text": supplied_application}
+    if not application:
         return None, {**failure("FIR_APPLICATION_REQUIRED"), "missing_fields": ["application"],
                       "document_id": document_id,
                       "message": "Provide and verify the verbatim original complaint/application before generating a diary."}
-    payload.update(firDocument=document_id, application=narrative, caseNumber=payload.get("caseNumber"), summary=summary)
+    payload.update(fir_document=document_id, application=application)
     return payload, None
+
+
+def approve_fir_payload(preview, edits):
+    payload = dict(preview)
+    for key, value in edits.items():
+        if key in FIR_FIELDS:
+            valid = value is None or isinstance(value, str) and bool(value.strip())
+        elif key in FIR_LISTS:
+            valid = isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value)
+        elif key in ("fir_document", "conversation_id", "application") and value == preview[key]:
+            continue
+        else:
+            valid = False
+        if not valid:
+            return None, {**failure("FIR_METADATA_INVALID"), "invalid_fields": [key]}
+        payload[key] = value
+    return payload, validate_fir_fields(payload)
+
+
+def diary_request(payload, *, summary=None):
+    body = {alias: payload[key] for key, alias in DIARY_FIELDS.items()
+            if payload[key] is not None or key == "case_number"}
+    body.update(application=payload["application"]["text"], summary=summary,
+                conversation_id=payload["conversation_id"])
+    if payload["legal_sections"]:
+        body["legalSection"] = ", ".join(payload["legal_sections"])
+    if payload["accused_names"]:
+        body["accusedPersons"] = payload["accused_names"]
+    return body
 
 
 def document_diagnostics(document_id, result):
@@ -155,12 +199,12 @@ def matching_cases(owner, payload):
 
     with db_errors():
         cases = get_db()["cases"].find(
-            {"firNumber": payload["firNumber"], **_case_filter(owner)},
+            {"firNumber": payload["fir_number"], **_case_filter(owner)},
             {"policeStation": 1, "district": 1},
         )
         with cases:
             return [str(case["_id"]) for case in cases if all(
-                names(case.get(key)) & names(payload[key]) for key in ("policeStation", "district")
+                names(case.get(DIARY_FIELDS[key])) & names(payload[key]) for key in ("police_station", "district")
             )]
 
 
@@ -550,8 +594,7 @@ class VoiceWorkflow:
         corrections = {key: value for key, value in (args.get("corrections") or {}).items() if value is not None}
         narrative = (self.supplied_application[1] if self.supplied_application
                      and self.supplied_application[0] == document_id else None)
-        payload, error = fir_payload(document_id, document or {}, corrections, supplied_application=narrative,
-                                     summary=args.get("summary"))
+        payload, error = fir_payload(document_id, document or {}, corrections, supplied_application=narrative)
         if error:
             return None, error
         cases = await run_in_threadpool(matching_cases, user.user_id, payload)
@@ -630,14 +673,14 @@ class VoiceWorkflow:
         identifier = str(uuid4())
         self.pending = {"id": identifier, "name": name, "path": path, "body": body, "case_id": case_id,
                         "expires": monotonic() + 90, "args": args}
-        fields = {"verified_document_id": body["firDocument"]} if name == "generate_case_diary" else {}
+        fields = {"verified_document_id": body["fir_document"]} if name == "generate_case_diary" else {}
         self.emit("confirmation_required", confirmation_id=identifier, operation=name, preview=preview,
                   expires_in_seconds=90, **fields)
         if name == "add_case_progress":
             return {**failure("CONFIRMATION_REQUIRED"), "progress_target": preview["progress_target"]}
         return failure("CONFIRMATION_REQUIRED")
 
-    async def confirm(self, confirmation_id, approved):
+    async def confirm(self, confirmation_id, approved, payload=None):
         async with self.lock:
             action = self.pending
             if not action or action["id"] != confirmation_id:
@@ -648,6 +691,8 @@ class VoiceWorkflow:
                 return name, failure("WRITE_DISABLED")
             if not approved or action["expires"] <= monotonic():
                 return name, failure("CONFIRMATION_CANCELLED" if not approved else "CONFIRMATION_EXPIRED")
+            if payload is not None and name != "generate_case_diary":
+                return name, failure("CONFIRMATION_INVALID")
             user = await self.access.authorize()
             case_id = action["case_id"]
             if case_id:
@@ -664,16 +709,30 @@ class VoiceWorkflow:
             else:
                 conversation = await run_in_threadpool(transcript_service.open_conversation, user, self.access.conversation_id)
                 stored_document = (conversation.get("voice_workflow") or {}).get("document_id")
-                if stored_document and stored_document != action["body"]["firDocument"]:
+                if stored_document and stored_document != action["body"]["fir_document"]:
                     return name, failure("FIR_CHANGED")
                 current, error = await self.fir_request(user, action["args"])
                 expected = {key: value for key, value in action["body"].items() if key != "conversation_id"}
                 if error or current != expected:
                     return name, (error if error and not error["ok"] else failure("FIR_CHANGED"))
+                if payload is not None:
+                    edited, error = approve_fir_payload(action["body"], payload)
+                    if error:
+                        return name, error
+                    identity_fields = ("fir_number", "police_station", "district")
+                    if any(edited[key] != expected[key] for key in identity_fields):
+                        cases = await run_in_threadpool(matching_cases, user.user_id, edited)
+                        if len(cases) > 1:
+                            return name, failure("FIR_MULTIPLE_CASES")
+                        if self.session.case_id and self.session.case_id not in cases:
+                            return name, failure("WORKFLOW_CONFLICT")
+                    action = {**action, "body": edited}
             return name, await self.submit(user, action)
 
     async def submit(self, user, action):
         name, body, path = (action[key] for key in ("name", "body", "path"))
+        if name == "generate_case_diary":
+            body = diary_request(body, summary=action.get("args", {}).get("summary"))
         # Dedupe independently of Gemini call IDs and socket identity.
         identity = body
         if name == "add_case_progress":

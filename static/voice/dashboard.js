@@ -139,7 +139,7 @@ function controls() {
   el('upload-progress').hidden = !busy;
   evidenceControls();
   el('cancel-upload').disabled = !s?.id || s.ending || !(s.uploadRequested || s.uploading || s.pendingDocument);
-  if (s?.confirmation) renderReview(s);
+  if (s?.confirmation) reviewControls(s);
   el('history-connect').disabled = !el('history-select').value || Boolean(s?.ending);
 }
 
@@ -407,7 +407,7 @@ async function ocrDetails(s, id) {
     put('char-count', [...data.text].length);
     put('ocr-text', data.text);
     put('ocr-metadata', JSON.stringify(data.metadata, null, 2));
-    if (s.confirmation) renderReview(s);
+    if (s.confirmation) reviewControls(s);
   } catch (error) {
     if (session === s && !s.ending && s.verifiedDocument === id && s.ocrDetailsRevision === revision) {
       put('ocr-text', 'Verified OCR details could not be loaded. ' + error.message);
@@ -755,45 +755,86 @@ function clearReview(s) {
   clearTimeout(s.reviewTimer);
   s.confirmation = null;
   el('confirmation').close();
-  put('preview');
+  el('preview').value = '';
   el('approve').disabled = true;
 }
 
-function authorizedReview(s, event) {
+function authorizedReview(s, event, body = event.preview) {
   if (!s.writes || !s.ready || s.ending || performance.now() >= event.deadline) return false;
   if (event.operation !== 'generate_case_diary') return true;
-  const body = event.preview;
   if (!body || s.uploadRequested || s.uploading || s.pendingDocument) return false;
-  return uuid.test(event.verified_document_id) && body.firDocument === event.verified_document_id
-    && (!s.documentId || s.documentId === body.firDocument)
-    && body.conversation_id === s.id
-    && ['firNumber', 'policeStation', 'district', 'fIRDate', 'complaintName', 'application']
+
+  const { fir_document, conversation_id, application, case_number } = body;
+  const narrative = application?.text;
+  // Validate the review payload before the server maps it to the Diary API request.
+  return uuid.test(event.verified_document_id) && fir_document === event.verified_document_id
+    && (!s.documentId || s.documentId === fir_document)
+    && conversation_id === s.id
+    && ['fir_number', 'police_station', 'district', 'fir_date', 'complainant_name']
       .every(key => typeof body[key] === 'string' && body[key].trim())
-    && ['caseNumber', 'summary'].every(key => body[key] === null || typeof body[key] === 'string');
+    && application?.found === true && typeof narrative === 'string' && narrative.trim().length > 0
+    && (case_number == null || typeof case_number === 'string');
+}
+
+function reviewEdits(event) {
+  if (event.operation !== 'generate_case_diary') return {};
+  try {
+    const body = JSON.parse(el('preview').value);
+    const original = event.preview;
+    if (!body || Object.keys(body).length !== Object.keys(original).length
+        || Object.keys(body).some(key => !Object.hasOwn(original, key))) return null;
+    const edits = Object.fromEntries(Object.entries(body)
+      .filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(original[key])));
+    if (['fir_document', 'conversation_id', 'application'].some(key => Object.hasOwn(edits, key))) return null;
+    const lists = ['legal_sections', 'accused_names', 'witness_names', 'investigation_actions_findings'];
+    for (const [key, value] of Object.entries(edits)) {
+      if (lists.includes(key) ? !Array.isArray(value) || !value.every(item => typeof item === 'string' && item.trim())
+        : value !== null && (typeof value !== 'string' || !value.trim())) return null;
+    }
+    return edits;
+  } catch {
+    return null;
+  }
 }
 
 function finishReview(approve) {
   const s = session;
   const event = s?.confirmation;
   if (!event) return;
-  if (approve && !authorizedReview(s, event)) return;
-  if (!s.ending) {
-    send(s, approve ? 'workflow.confirm' : 'workflow.cancel', { confirmation_id: event.confirmation_id });
+  const fields = { confirmation_id: event.confirmation_id };
+  if (approve) {
+    const edits = reviewEdits(event);
+    if (!edits || !authorizedReview(s, event, { ...event.preview, ...edits })) return;
+    if (Object.keys(edits).length) fields.payload = edits;
   }
+  if (!s.ending) send(s, approve ? 'workflow.confirm' : 'workflow.cancel', fields);
   clearReview(s);
+}
+
+function reviewControls(s) {
+  const event = s.confirmation;
+  const edits = reviewEdits(event);
+  const allowed = edits && authorizedReview(s, event, { ...event.preview, ...edits });
+  put('approval-status', !s.writes ? 'Writes are disabled for this connection.'
+    : !s.ready ? 'Waiting for the voice connection.'
+    : !edits ? 'Enter valid JSON and preserve the application and linkage fields.'
+    : allowed ? (event.operation === 'generate_case_diary'
+      ? 'Review and edit the metadata before approving.' : 'Review the proposed fields before approving.')
+    : 'Approval requires the verified FIR and its application narrative.');
+  el('approve').disabled = !allowed;
 }
 
 function renderReview(s) {
   const event = s.confirmation;
-  const preview = event.operation === 'generate_case_diary' ? event.preview : { ...event.preview, conversation_id: s.id };
-  const allowed = authorizedReview(s, event);
-  put('preview', JSON.stringify(preview, null, 2));
-  put('approval-status', !s.writes ? 'Writes are disabled for this connection.'
-    : !s.ready ? 'Waiting for the voice connection.'
-    : allowed ? 'Review the proposed fields before approving.'
-    : 'Approval requires the verified FIR and its application narrative.');
-  el('approve').disabled = !allowed;
+  const generation = event.operation === 'generate_case_diary';
+  el('preview').value = JSON.stringify(generation ? event.preview : { ...event.preview, conversation_id: s.id }, null, 2);
+  el('preview').readOnly = !generation;
+  reviewControls(s);
 }
+
+el('preview').oninput = () => {
+  if (session?.confirmation) reviewControls(session);
+};
 
 function review(s, event) {
   clearReview(s);

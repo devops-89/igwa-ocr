@@ -22,12 +22,33 @@ const document = {
   },
 };
 const context = vm.createContext({
-  document, URL, crypto: webcrypto, TextEncoder, window: { addEventListener() {} }, performance: { now: () => 100 },
+  document, URL, WebSocket: { OPEN: 1 }, crypto: webcrypto, TextEncoder, window: { addEventListener() {} }, performance: { now: () => 100 },
   requestAnimationFrame() {}, clearTimeout() {}, setTimeout() {},
   fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
 });
 const dashboard = path.join(__dirname, '../../static/voice/dashboard.js');
 vm.runInContext(fs.readFileSync(dashboard, 'utf8'), context, { filename: dashboard });
+
+if (process.argv.includes('--approve-diary')) {
+  const { review, conversationId, edits } = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const sent = [];
+  context.reviewSession = {
+    ready: true, writes: true, id: conversationId, documentId: review.verified_document_id,
+    socket: { readyState: 1, send(message) { sent.push(JSON.parse(message)); } },
+  };
+  vm.runInContext('session = reviewSession', context);
+  vm.runInContext('receive', context)(context.reviewSession, review);
+  assert.equal(document.getElementById('approve').disabled, false);
+  const editor = document.getElementById('preview');
+  editor.value = JSON.stringify({ ...JSON.parse(editor.value), ...edits });
+  editor.oninput();
+  assert.equal(document.getElementById('approve').disabled, false);
+  document.getElementById('approve').onclick();
+  assert.equal(sent.length, 1);
+  assert.equal(document.getElementById('approve').disabled, true);
+  process.stdout.write(JSON.stringify(sent[0]));
+  process.exit(0);
+}
 
 if (process.argv.includes('--pdf-snapshot')) {
   const { snapshot, case_pdf_url, diary_pdf_url } = JSON.parse(fs.readFileSync(0, 'utf8'));
@@ -42,9 +63,10 @@ const documentId = 'c6fd99ba-1369-4f2d-89c7-dde1a93252c1';
 const conversation = '0123456789abcdef01234567';
 const original = '  सेवा में,\n\nशिकायत का मूल पाठ।  ';
 const body = {
-  firDocument: documentId, conversation_id: conversation, firNumber: '42/2026',
-  policeStation: 'Station', district: 'District', fIRDate: '2026-12-06',
-  complaintName: 'Complainant', caseNumber: null, summary: null, application: original,
+  fir_document: documentId, conversation_id: conversation, fir_number: '42/2026',
+  police_station: 'Station', district: 'District', fir_date: '2026-12-06',
+  complainant_name: 'Complainant', case_number: null, application: { found: true, start_page: 2, end_page: 3, text: original },
+  legal_sections: ["BNS 303"],
 };
 const event = {
   operation: 'generate_case_diary', verified_document_id: documentId, deadline: 200, preview: body,
@@ -53,19 +75,35 @@ const session = { ready: true, writes: true, id: conversation, confirmation: eve
 
 render(session);
 assert.equal(document.getElementById('approve').disabled, false);
-assert.deepEqual(JSON.parse(document.getElementById('preview').textContent), body);
+assert.deepEqual(JSON.parse(document.getElementById('preview').value), body);
 assert.equal(permitted({ ...session, writes: false }, event), false);
 assert.equal(permitted({ ...session, pendingDocument: documentId }, event), false);
 assert.equal(permitted({ ...session, documentId: 'f976759c-bc37-45cd-8e05-98a9f486bb6a' }, event), false);
 assert.equal(permitted(session, { ...event, deadline: 99 }), false);
 assert.equal(permitted(session, { ...event, verified_document_id: null }), false);
-for (const key of ['application', 'fIRDate', 'conversation_id', 'summary', 'caseNumber']) {
+for (const key of ['application', 'fir_date', 'conversation_id']) {
   const { [key]: missing, ...incomplete } = body;
   assert.equal(permitted(session, { ...event, preview: incomplete }), false, key);
 }
+const { case_number: optionalCaseNumber, ...withoutCaseNumber } = body;
+render({ ...session, confirmation: { ...event, preview: withoutCaseNumber } });
+assert.equal(document.getElementById('approve').disabled, false);
+assert.deepEqual(JSON.parse(document.getElementById('preview').value), withoutCaseNumber);
+assert.equal(permitted(session, { ...event, preview: { ...body, case_number: 42 } }), false);
+assert.equal(permitted(session, { ...event, preview: { ...body, application: original } }), false);
+assert.equal(permitted(session, { ...event, preview: {
+  ...body, application: { ...body.application, found: false },
+} }), false);
 assert.equal(permitted({ ...session, ocrText: 'unrelated text' }, {
-  ...event, preview: { ...body, application: '  ' },
+  ...event, preview: { ...body, application: { ...body.application, text: '  ' } },
 }), false);
+
+const editor = document.getElementById('preview');
+const edits = vm.runInContext('reviewEdits', context);
+editor.value = JSON.stringify({ ...body, legal_sections: ['BNS 304'] });
+assert.equal(JSON.stringify(edits(event)), '{"legal_sections":["BNS 304"]}');
+editor.value = JSON.stringify({ ...body, application: { ...body.application, text: 'modified' } });
+assert.equal(edits(event), null);
 
 const receive = vm.runInContext('receive', context);
 const evidenceSession = { ready: true, writes: true, id: conversation, documentId, verifiedDocument: documentId };
