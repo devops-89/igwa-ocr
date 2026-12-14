@@ -521,10 +521,19 @@ function evidenceControls() {
   const pending = s?.evidence?.status === 'pending';
   const busy = Boolean(s?.evidenceOperation);
   el('evidence-files').disabled = !s?.ready || !s.writes || !pending || busy;
+  el('evidence-description').disabled = el('evidence-files').disabled;
+  el('evidence-category').disabled = el('evidence-files').disabled;
   el('evidence-send').disabled = el('evidence-files').disabled || !el('evidence-files').files?.length;
   el('evidence-cancel').disabled = !s?.ready || !s.writes || !pending;
   el('evidence-refresh').disabled = !s?.ready || !(s.evidence?.case_id || s.caseId);
   el('evidence-progress').hidden = !busy;
+}
+
+function evidenceDefaults(update = {}) {
+  const category = Object.hasOwn(evidenceTypes, update.evidence_category) ? update.evidence_category : 'PHOTOGRAPH';
+  el('evidence-category').value = category;
+  el('evidence-files').accept = evidenceTypes[category];
+  el('evidence-description').value = typeof update.description === 'string' ? update.description : '';
 }
 
 function evidenceState(s, update) {
@@ -534,7 +543,7 @@ function evidenceState(s, update) {
     s.evidenceOperation?.abort();
     s.evidenceOperation = null;
     el('evidence-files').value = '';
-    el('evidence-description').value = '';
+    evidenceDefaults(update);
     el('evidence-list').replaceChildren();
     put('evidence-count', '—');
   }
@@ -916,6 +925,7 @@ function receive(s, event) {
     case 'assistant.audio_complete':
       s.player?.port.postMessage({ type: 'complete', generation: event.generation });
       break;
+    case 'evidence.upload.request':
     case 'upload_required':
       if (event.upload_kind === 'evidence') {
         if (event.conversation_id === s.id && objectId.test(event.case_id) && uuid.test(event.request_id)
@@ -933,6 +943,15 @@ function receive(s, event) {
       s.uploadRequested = event;
       controls();
       maybeAutoUpload();
+      break;
+    case 'fir.context':
+      if (s.documentId !== event.document_id) s.applicationDocument = null;
+      resetUpload(s, 'Checking FIR');
+      s.documentId = uuid.test(event.document_id) ? event.document_id : null;
+      s.verifiedDocument = event.qna_ready ? s.documentId : null;
+      showOcr(s, event.code || event.status, event);
+      if (s.verifiedDocument) ocrDetails(s, s.verifiedDocument);
+      controls();
       break;
     case 'upload_completed':
     case 'ocr_processing':
@@ -1032,6 +1051,7 @@ function receive(s, event) {
 
 function release(s) {
   s.evidenceOperation?.abort();
+  evidenceDefaults();
   clearApplicationEntry();
   s.abort.abort();
   s.uploadAbort?.abort();
@@ -1073,6 +1093,7 @@ function connect(id = el('conversation').value.trim()) {
   el('cases').replaceChildren();
   diary(s, {});
   el('evidence-files').value = '';
+  evidenceDefaults();
   el('evidence-list').replaceChildren();
   put('evidence-case', '—');
   put('evidence-count', '—');

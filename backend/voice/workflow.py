@@ -5,7 +5,7 @@ from datetime import date, datetime
 import hashlib
 import json
 from time import monotonic
-from typing import Annotated
+from typing import Annotated, Literal
 import unicodedata
 from uuid import uuid4
 
@@ -18,7 +18,7 @@ from backend.config import get_settings as chatbot_settings
 from backend.db import db_errors, get_db
 from backend.resource_access import _case_filter, authorize_references
 from backend.service import APIError
-from backend.voice import api_client, evidence, transcript_service, workflow_store
+from backend.voice import api_client, evidence, fir_catalog, transcript_service, workflow_store
 from backend.voice.forwarding import forward_read, frontend_result, normalized_result
 from backend.voice.diary_result import diary_context, diary_records, exact_diary, normalize_diary, url_hash
 from backend.voice.logger import log
@@ -58,6 +58,7 @@ class FIRCorrections(Arguments):
 
 
 class GenerateDiary(Arguments):
+    fir_number: str | None = Field(None, min_length=1, max_length=80, pattern=r"\S")
     corrections: FIRCorrections | None = None
     summary: Correction | None = None
 
@@ -66,17 +67,29 @@ class AddProgress(CaseSelection):
     progress: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1500)]
 
 
+class EvidenceUpload(CaseSelection):
+    description: str | None = Field(None, max_length=evidence.DESCRIPTION_LIMIT,
+                                    description="Optional user-spoken description shared by the entire batch.")
+    evidence_category: Literal[*evidence.CATEGORY_VALUES] | None = None
+
+
 WORKFLOW_TOOLS = {
-    "request_fir_upload": (Arguments, "Open the FIR PDF upload flow. A pending response means the user can now select a file, not that OCR succeeded."),
+    "get_uploaded_firs": (fir_catalog.UploadedFirs, "List the user's own uploaded FIR records across conversations. Select explicitly by document_id."),
+    "search_uploaded_fir": (fir_catalog.SearchFir, "Search owned FIRs by number, optionally narrowing by police station, district or FIR date. Never guess between matches."),
+    "select_fir_document": (fir_catalog.SelectFir, "Verify and select an owned FIR by exact document_id from an unambiguous search or explicit user choice. Does not generate a diary."),
+    "request_fir_upload": (Arguments, "Open the picker for a NEW PDF only. For an earlier upload use get_uploaded_firs or search_uploaded_fir and select_fir_document."),
     "get_ocr_document": READ_TOOLS["get_ocr_document"],
     "get_fir_metadata": (OCRSelection, "Read FIR metadata for the verified OCR document. Never infer missing fields."),
     "get_conversation_history": (Conversation, "Read recent completed messages in the active conversation."),
     "get_user_cases": (Pagination, "List the caller's cases newest first, including the total count."),
     "get_latest_diary": (CaseSelection, "Read the latest diary and whether progress can go into it or will roll over. A locked diary still allows new progress on the next diary."),
     "select_case": (CaseSelection, "Select an owned case after user disambiguation. Use newest only if requested."),
-    "generate_case_diary": (GenerateDiary, "Prepare diary generation from the verified FIR and its original application. Include only corrections and a separate diary summary explicitly supplied by the user. Client approval is required."),
+    "generate_case_diary": (GenerateDiary, "Prepare a diary from the verified FIR and original application. Pass an explicitly requested number as fir_number, never as a correction. Include only explicit corrections and summary. Client approval is required."),
     "add_case_progress": (AddProgress, "Collect the user's exact factual details and prepare progress for explicit client approval. Requires an existing diary. The progress API automatically uses or creates the next applicable diary after locking. Do not generate a diary first."),
-    "request_evidence_upload": (CaseSelection, "Open the separate evidence attachment picker for an existing owned case. Wait for a verified outcome before reporting success."),
+    "request_evidence_upload": (EvidenceUpload, "Open the evidence picker for an owned case. Copy only the user's "
+                                "explicit spoken description in its original language, preserving facts. Set "
+                                "evidence_category only for a stated file type. Omit unspecified values without "
+                                "asking. Never invent details or claim a draft was saved. Await verified upload."),
     "get_evidence_upload_status": (Arguments, "Get the current conversation's latest evidence upload attempt and verified outcome. Call for questions about whether a new upload succeeded."),
     "lock_diary": (CaseSelection, "Prepare locking the latest diary. The application must explicitly confirm the exact diary."),
 }
@@ -226,6 +239,9 @@ class VoiceWorkflow:
         self.upload_deadline: float | None = None
         self.verified_document_id = None
         self.last_fir_status = None
+        self.fir_context = None
+        self.restored_document_id = None
+        self.selection_required = False
         self.lock = asyncio.Lock()
 
     async def save(self, user, **values):
@@ -260,18 +276,128 @@ class VoiceWorkflow:
             except APIError as exc:
                 if exc.status_code != 404:
                     raise
-        self.last_fir_status = saved.get("ocr_status")
-        if not self.context.get("document_id"):
-            candidates = await run_in_threadpool(conversation_ocr_ids, user, self.access.conversation_id)
-            if len(candidates) == 1:
-                self.context["document_id"] = next(iter(candidates))
         if case_id != saved.get("case_id") or not case_id:
             self.context.update(diary_context({"case_id": case_id}))
             self.context["pdf_revision"] = saved.get("pdf_revision")
+        self.pending = self.supplied_application = self.verified_document_id = None
+        self.awaiting_fir = self.upload_requested = False
+        self.upload_deadline = None
+        self.last_fir_status = self.session.ocr_document_id = self.fir_context = None
+        self.selection_required = False
+        document_id = saved.get("document_id")
+        if not document_id:
+            candidates = await run_in_threadpool(conversation_ocr_ids, user, self.access.conversation_id)
+            if not candidates:
+                records = await run_in_threadpool(fir_catalog.find, user.user_id, {"limit": 2},
+                                                  conversation_id=self.access.conversation_id)
+                candidates = {item["document_id"] for item in records["firs"]}
+            if len(candidates) > 1:
+                self.selection_required = True
+                self.fir_context = failure("FIR_AMBIGUOUS")
+                return
+            document_id = next(iter(candidates), None)
+        self.restored_document_id = document_id
+        if document_id:
+            try:
+                async with asyncio.timeout(min(5, self.settings.tool_request_timeout)):
+                    _, self.fir_context = await self.refresh_fir(user, document_id, restoring=True)
+            except TimeoutError:
+                self.fir_context = failure("OCR_SERVICE_UNAVAILABLE")
+            except APIError as exc:
+                if exc.status_code != 409:
+                    raise
+                self.fir_context = failure("FIR_CHANGED")
+            if not self.fir_context.get("document_id"):
+                self.last_fir_status = self.fir_context["code"]
+
+    async def read_selected(self, document_id, retrieved):
+        if not retrieved:
+            return await self.document(document_id)
+        record = await run_in_threadpool(fir_catalog.owned_record, self.access.owner, document_id)
+        document = await self.access.read_ocr(document_id, linked=True, excerpt=True,
+                                              timeout=self.settings.tool_request_timeout)
+        if (not document or document.get("conversation_id") != record.get("conversation_id")
+                or document.get("user_id", self.access.owner) != self.access.owner):
+            raise APIError(404, "ocr_document_not_found", "The selected OCR document is unavailable.")
+        return document
+
+    async def refresh_fir(self, user, document_id, *, selecting=False, restoring=False):
+        document, summary = await self._check_fir(user, document_id, selecting=selecting, restoring=restoring)
+        if not document and not selecting:
+            self.verified_document_id = self.session.ocr_document_id = None
+            self.last_fir_status = summary["code"]
+            self.fir_context = summary
+        return document, summary
+
+    async def _check_fir(self, user, document_id, *, selecting, restoring):
+        document_id = canonical_uuid(document_id)
+        if not document_id:
+            return None, failure("OCR_DOCUMENT_NOT_FOUND")
+        retrieved = selecting or bool(self.context.get("fir_retrieved"))
+        try:
+            document = await self.read_selected(document_id, retrieved)
+        except APIError as exc:
+            if exc.status_code not in (403, 404) and exc.status_code < 500:
+                raise
+            return None, failure("OCR_DOCUMENT_NOT_FOUND" if exc.status_code in (403, 404) else "OCR_SERVICE_UNAVAILABLE")
+        except (TimeoutError, httpx.HTTPError, ValueError):
+            return None, failure("OCR_SERVICE_UNAVAILABLE")
+        if not document or document.get("user_id", user.user_id) != user.user_id:
+            return None, failure("OCR_DOCUMENT_NOT_FOUND")
+        status = ocr_state(document)
+        details = document_diagnostics(document_id, document)
+        identity = fir_catalog.identity(document) if details["classification"] == "FIR" else {}
+        error = details["diary_code"]
+        verified = status == "READY" and not fir_classification_error(document)
+        summary = {"ok": verified, "verified": verified,
+                   "document_id": document_id, "status": status, **identity, **details}
+        if error:
+            summary["code"] = error
+        if selecting and not summary["ok"]:
+            return None, summary
+        conversation = await run_in_threadpool(transcript_service.open_conversation, user, self.access.conversation_id)
+        binding = conversation.get("case_id")
+        cases = {item for item in (binding, self.session.case_id) if item}
+        if verified and (retrieved or document_id == self.restored_document_id):
+            linked = await run_in_threadpool(fir_catalog.linked_cases, user.user_id, document_id)
+            if len(linked) == 1:
+                summary["existing_case_id"] = linked[0]
+            if cases:
+                if linked:
+                    compatible = cases.issubset(linked)
+                else:
+                    complete = all(identity.get(key) for key in ("fir_number", "police_station", "district"))
+                    compatible = complete and cases.issubset(await run_in_threadpool(matching_cases, user.user_id, identity))
+                if not compatible:
+                    return None, failure("WORKFLOW_CONFLICT")
+        values = dict(document_id=document_id, fir_retrieved=retrieved, fir_number=identity.get("fir_number"),
+                      ocr_status=status, ocr_classification=details["classification"], ocr_diary_code=error)
+        await run_in_threadpool(workflow_store.save_context, user, self.access.conversation_id, values,
+                                expected_document=self.context.get("document_id"), expected_case=binding)
+        changed = self.context.get("document_id") != document_id
+        self.context.update(values)
+        self.last_fir_status = status
+        self.session.ocr_document_id = document_id
+        self.verified_document_id = document_id if status == "READY" else None
+        previous = self.fir_context
+        self.fir_context = summary
+        if selecting:
+            if changed:
+                self.supplied_application = None
+            self.awaiting_fir = self.upload_requested = self.selection_required = False
+            self.upload_deadline = None
+        if selecting or (not restoring and previous and previous != summary):
+            self.emit("fir.context", **summary)
+        return document, summary
 
     def notice(self, kind, **fields):
         self.emit(kind, **fields)
         self.cue({"event": kind, **fields})
+
+    def emit_evidence_request(self, state):
+        fields = evidence.request_event(state, self.access.conversation_id)
+        self.emit("upload_required", **fields)
+        self.emit("evidence.upload.request", **fields)
 
     def restore_evidence_events(self):
         state = self.restored_evidence
@@ -279,7 +405,7 @@ class VoiceWorkflow:
             return
         public = evidence.public_state(state)
         if public["status"] == "pending" and self.settings.enable_workflow_writes:
-            self.emit("upload_required", **evidence.request_event(state, self.access.conversation_id))
+            self.emit_evidence_request(state)
         else:
             self.emit("evidence.upload.status", ok=True, **public)
 
@@ -299,7 +425,10 @@ class VoiceWorkflow:
             self.awaiting_fir = True
             self.verified_document_id = None
             self.last_fir_status = None
-            await self.save(user, document_id=document_id, ocr_status="processing", fir_number=None)
+            self.selection_required = False
+            self.supplied_application = self.fir_context = self.restored_document_id = None
+            await self.save(user, document_id=document_id, ocr_status="processing", fir_number=None,
+                            fir_retrieved=False, ocr_classification=None, ocr_diary_code="OCR_PENDING")
             self.session.ocr_document_id = document_id
             if ocr_text_ready(result):
                 self.verified_document_id = document_id
@@ -314,10 +443,13 @@ class VoiceWorkflow:
                         return failure("UPLOAD_REPLACED")
                     diagnostics = document_diagnostics(document_id, result)
                     metadata = metadata_fields(result)
-                    await self.save(await self.access.authorize(), ocr_status=status,
-                                    fir_number=metadata.get("fir_number") if diagnostics["classification"] == "FIR" else None,
-                                    ocr_classification=diagnostics["classification"],
-                                    ocr_diary_code=diagnostics["diary_code"])
+                    values = dict(ocr_status=status,
+                                  fir_number=metadata.get("fir_number") if diagnostics["classification"] == "FIR" else None,
+                                  ocr_classification=diagnostics["classification"],
+                                  ocr_diary_code=diagnostics["diary_code"])
+                    await run_in_threadpool(workflow_store.save_context, await self.access.authorize(),
+                                            self.access.conversation_id, values, expected_document=document_id)
+                    self.context.update(values)
                     self.emit("ocr_completed", document_id=document_id, status=status,
                               ready=status == "READY", **diagnostics)
                     self.finish_upload(status, document_id=document_id, diagnostics=diagnostics)
@@ -440,6 +572,28 @@ class VoiceWorkflow:
     async def execute(self, name, args):
         async with self.lock:
             user = await self.access.authorize()
+            if name in ("get_uploaded_firs", "search_uploaded_fir"):
+                result = await run_in_threadpool(fir_catalog.find, user.user_id, args)
+                if name == "search_uploaded_fir":
+                    self.selection_required = result["ambiguous"] or not result["firs"] or (
+                        result["firs"][0]["document_id"] != self.verified_document_id
+                    )
+                    if not result["firs"]:
+                        return failure("FIR_NOT_FOUND")
+                    if result["ambiguous"]:
+                        return {**failure("FIR_AMBIGUOUS"), **result}
+                return {"ok": True, **result}
+            if name == "select_fir_document":
+                if self.pending and self.pending["expires"] > monotonic():
+                    return failure("CONFIRMATION_ALREADY_PENDING")
+                if self.awaiting_fir and self.upload_deadline is None:
+                    return failure("OCR_PENDING")
+                document, result = await self.refresh_fir(user, args["document_id"], selecting=True)
+                if document:
+                    forward_read(document)
+                else:
+                    self.selection_required = True
+                return result
             if name == "request_fir_upload":
                 return self.request_upload(replace=True)
             if name == "get_evidence_upload_status":
@@ -482,7 +636,7 @@ class VoiceWorkflow:
                     args = {**args, "excerpt_query": "", "text_offset": None}
                 if self.awaiting_fir and (name == "get_fir_metadata" or not self.verified_document_id):
                     return failure("OCR_NOT_VERIFIED")
-                if not self.verified_document_id and self.last_fir_status not in (
+                if not self.context.get("document_id") and not self.verified_document_id and self.last_fir_status not in (
                     None, "processing", "READY", "UNSUPPORTED_DOCUMENT", "OCR_METADATA_UNAVAILABLE"
                 ):
                     return failure("OCR_NOT_VERIFIED")
@@ -490,11 +644,15 @@ class VoiceWorkflow:
                 if current:
                     if args.get("document_id") and canonical_uuid(args["document_id"]) != current:
                         return failure("OCR_DOCUMENT_MISMATCH")
-                    document = await self.document(current) or {}
+                    document, summary = await self.refresh_fir(user, current)
+                    if not document:
+                        return summary
                     state = ocr_state(document)
                     if not ocr_text_ready(document):
                         return failure(state)
                     if name == "get_fir_metadata":
+                        if state != "READY":
+                            return failure(state)
                         if code := fir_classification_error(document):
                             return failure(code)
                     elif document.get("metadata_status") != "completed" or not metadata_fields(document):
@@ -529,8 +687,11 @@ class VoiceWorkflow:
                         "progress_target": "next_diary" if diary.get("is_locked") is True else "date_appropriate_diary"}
             if not self.settings.enable_workflow_writes:
                 return failure("WRITE_DISABLED")
-            state = await run_in_threadpool(evidence.create_request, user, self.access.conversation_id, case_id)
-            self.emit("upload_required", **evidence.request_event(state, self.access.conversation_id))
+            state = await run_in_threadpool(
+                evidence.create_request, user, self.access.conversation_id, case_id,
+                description=args.get("description"), evidence_category=args.get("evidence_category"),
+            )
+            self.emit_evidence_request(state)
             return {"ok": True, "upload_required": True, **evidence.public_state(state)}
 
     async def evidence_state(self, user):
@@ -594,13 +755,22 @@ class VoiceWorkflow:
             if not self.upload_requested:
                 return None, self.request_upload()
             return None, failure("OCR_NOT_VERIFIED")
-        if self.last_fir_status not in (
-            None, "processing", "READY", "UNSUPPORTED_DOCUMENT", "OCR_METADATA_UNAVAILABLE"
-        ):
-            return None, failure(self.last_fir_status)
+        if self.selection_required:
+            return None, failure("FIR_SELECTION_REQUIRED")
         if not document_id:
+            if self.last_fir_status:
+                return None, failure(self.last_fir_status)
+            available = await run_in_threadpool(fir_catalog.find, user.user_id, {})
+            if available["firs"]:
+                return None, {**failure("FIR_SELECTION_REQUIRED"), **available}
             return None, self.request_upload()
-        document = await self.document(document_id)
+        document, summary = await self.refresh_fir(user, document_id)
+        if not document:
+            return None, summary
+        if args.get("fir_number") and fir_catalog.normalized("fir_number", args["fir_number"]) != (
+            fir_catalog.normalized("fir_number", summary.get("fir_number", ""))
+        ):
+            return None, failure("FIR_CHANGED")
         corrections = {key: value for key, value in (args.get("corrections") or {}).items() if value is not None}
         narrative = (self.supplied_application[1] if self.supplied_application
                      and self.supplied_application[0] == document_id else None)
@@ -608,6 +778,23 @@ class VoiceWorkflow:
         if error:
             return None, error
         cases = await run_in_threadpool(matching_cases, user.user_id, payload)
+        conversation = await run_in_threadpool(transcript_service.open_conversation, user, self.access.conversation_id)
+        bound = conversation.get("case_id")
+        if bound and (bound not in cases or self.session.case_id not in (None, bound)):
+            return None, failure("WORKFLOW_CONFLICT")
+        linked_case = summary.get("existing_case_id")
+        if linked_case:
+            if linked_case not in cases:
+                return None, failure("WORKFLOW_CONFLICT")
+            listing = await self.pdf_listing(linked_case)
+            if not listing or not isinstance(listing.get("diaries"), list):
+                return None, failure("DIARY_LOOKUP_UNAVAILABLE")
+            if diary := await self.latest(linked_case, listing):
+                result = {"ok": True, "diary_reused": True,
+                          **self.diary_result(diary, linked_case, diary["diary_id"], listing=listing)}
+                return None, await asyncio.to_thread(frontend_result, result, diary, "verified_existing_diary")
+            if listing["diaries"]:
+                return None, failure("DIARY_LOOKUP_UNAVAILABLE")
         if len(cases) > 1:
             case_id = self.session.case_id
             listing = await self.pdf_listing(case_id) if case_id in cases else None
@@ -616,7 +803,7 @@ class VoiceWorkflow:
                 if ObjectId.is_valid(diary_id):
                     result = {"ok": True, "diary_reused": True,
                               **self.diary_result(diary, case_id, diary_id, listing=listing)}
-                    return None, frontend_result(result, diary, "verified_existing_diary")
+                    return None, await asyncio.to_thread(frontend_result, result, diary, "verified_existing_diary")
             self.emit("case_selection_required", cases=[{"id": case_id} for case_id in cases[:10]])
             return None, failure("FIR_MULTIPLE_CASES")
         if self.session.case_id and self.session.case_id not in cases:
@@ -632,7 +819,9 @@ class VoiceWorkflow:
             selected = (conversation.get("voice_workflow") or {}).get("document_id")
             if self.awaiting_fir or document_id != self.context.get("document_id") or selected not in (None, document_id):
                 return failure("FIR_CHANGED")
-            document = await self.document(document_id) or {}
+            document, summary = await self.refresh_fir(user, document_id)
+            if not document:
+                return summary
             if ocr_state(document) != "READY":
                 return failure("OCR_NOT_VERIFIED")
             if code := fir_classification_error(document):
@@ -648,10 +837,26 @@ class VoiceWorkflow:
         if self.pending and self.pending["expires"] > monotonic():
             return failure("CONFIRMATION_ALREADY_PENDING")
         if name == "generate_case_diary":
+            if args.get("fir_number"):
+                number = fir_catalog.normalized("fir_number", args["fir_number"])
+                selected = self.context.get("fir_number") or ""
+                if self.selection_required or not selected or fir_catalog.normalized("fir_number", selected) != number:
+                    self.selection_required = True
+                    results = await run_in_threadpool(fir_catalog.find, user.user_id, {"fir_number": args["fir_number"]})
+                    if not results["firs"]:
+                        return failure("FIR_NOT_FOUND")
+                    if results["ambiguous"]:
+                        return {**failure("FIR_AMBIGUOUS"), **results}
+                    if self.awaiting_fir and self.upload_deadline is None:
+                        return failure("OCR_PENDING")
+                    _, selected_result = await self.refresh_fir(user, results["firs"][0]["document_id"], selecting=True)
+                    if not selected_result["ok"]:
+                        return selected_result
             body, error = await self.fir_request(user, args)
             if error:
                 if error["ok"]:
-                    await self.save_diary(user, error)
+                    if self.session.case_id == error["case_id"]:
+                        await self.save_diary(user, error)
                     self.emit("diary_generated", **error)
                     return normalized_result(error)
                 return error
@@ -735,7 +940,7 @@ class VoiceWorkflow:
                         cases = await run_in_threadpool(matching_cases, user.user_id, edited)
                         if len(cases) > 1:
                             return name, failure("FIR_MULTIPLE_CASES")
-                        if self.session.case_id and self.session.case_id not in cases:
+                        if any(item and item not in cases for item in (self.session.case_id, conversation.get("case_id"))):
                             return name, failure("WORKFLOW_CONFLICT")
                     action = {**action, "body": edited}
             return name, await self.submit(user, action)
@@ -766,7 +971,7 @@ class VoiceWorkflow:
             result.update(pdf_download_url=snapshot["case_pdf_url"], download_url=snapshot["case_pdf_url"])
             self.session.case_id = case_id
             await self.save_diary(user, result)
-            return frontend_result(result, record, "verified_existing_diary")
+            return await asyncio.to_thread(frontend_result, result, record, "verified_existing_diary")
 
         trace = api_client.tool_context.set((self.session.session_id, self.request_id, name, action["id"]))
         try:
@@ -808,4 +1013,4 @@ class VoiceWorkflow:
         await run_in_threadpool(workflow_store.complete, user, self.access.conversation_id, key, attempt, result)
         self.session.case_id = case_id
         await self.save_diary(user, result)
-        return frontend_result(result, upstream)
+        return await asyncio.to_thread(frontend_result, result, upstream)

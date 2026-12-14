@@ -15,7 +15,7 @@ from backend import auth
 from backend.config import get_settings as chatbot_settings
 from backend.resource_access import authorize_references
 from backend.service import APIError
-from backend.voice import api_client, evidence, transcript_service, workflow_store
+from backend.voice import api_client, evidence, fir_catalog, transcript_service, workflow_store
 from backend.voice.diary_result import diary_context, diary_records, exact_diary, normalize_diary
 from backend.voice.real_tools import canonical_uuid
 from backend.voice.ocr_result import metadata_fields, ocr_text, ocr_text_ready
@@ -260,9 +260,12 @@ async def context(request: Request, conversation_id: str):
             if exc.status_code != 404:
                 raise
             evidence_state = {}
+    upload = evidence.public_state(evidence_state)
+    if upload["status"] == "pending":
+        upload.update(evidence.picker_defaults(evidence_state))
     return JSONResponse({
         "document_id": saved.get("document_id"), "ocr_status": saved.get("ocr_status"),
-        "evidence_upload": evidence.public_state(evidence_state),
+        "evidence_upload": upload,
         **diary_context(snapshot),
     }, headers=CACHE)
 
@@ -306,7 +309,8 @@ async def evidence_upload(request: Request, conversation_id: str, case_id: str, 
         description = form.getlist("description")
         if (not 1 <= len(files) <= 10 or len(categories) != len(files)
                 or any(category not in evidence.CATEGORY_VALUES for category in categories)
-                or len(description) > 1 or any(not isinstance(value, str) or len(value) > 2000 for value in description)
+                or len(description) > 1 or any(not isinstance(value, str) or len(value) > evidence.DESCRIPTION_LIMIT
+                                               for value in description)
                 or any(not isinstance(item, UploadFile) or not item.filename for item in files)):
             raise APIError(422, "invalid_evidence", "Supply evidence files and one matching category per file.")
         if any((item.size or 0) > 50 * 1024 * 1024 for item in files) or sum(item.size or 0 for item in files) > limit:
@@ -396,10 +400,15 @@ async def document(request: Request, conversation_id: str, document_id: str):
     if (not canonical_uuid(document_id) or saved.get("document_id") != document_id
             or saved.get("ocr_status") not in ("processing", "READY", "UNSUPPORTED_DOCUMENT", "OCR_METADATA_UNAVAILABLE")):
         raise APIError(404, "document_not_ready", "Verified OCR is unavailable.")
+    source = conversation_id
+    if saved.get("fir_retrieved"):
+        record = await run_sync(fir_catalog.owned_record, conversation["user_id"], document_id)
+        source = record.get("conversation_id")
     result = json_result(await upstream("GET", get_settings().ocr_api_base_url,
                                        f"/python/ocr/{document_id}", token=token, timeout=15))
     if (result.get("success") is not True or result.get("document_id") != document_id
-            or result.get("conversation_id") != conversation_id or not ocr_text_ready(result)):
+            or result.get("user_id", conversation["user_id"]) != conversation["user_id"]
+            or result.get("conversation_id") != source or not ocr_text_ready(result)):
         raise APIError(404, "document_not_ready", "Verified OCR is unavailable.")
     metadata = metadata_fields(result) if result.get("metadata_status") == "completed" else {}
     return JSONResponse({**document_diagnostics(document_id, result), "text": ocr_text(result),

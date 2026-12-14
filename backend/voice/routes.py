@@ -234,7 +234,10 @@ class Bridge:
                 self.emit("speech.started" if speaking else "speech.ended")
 
     def workflow(self) -> None:
-        self.emit("workflow.changed", state=self.session.workflow, document_id=self.session.document_id,
+        fir = self.orchestrator and self.orchestrator.fir_context
+        selected = fir.get("document_id") if fir and fir.get("verified") else None
+        self.emit("workflow.changed", state="FIR_UPLOADED" if selected else self.session.workflow,
+                  document_id=selected or self.session.document_id,
                   case_id=self.session.case_id)
 
     def rate_rejected(self, category, reason):
@@ -513,6 +516,8 @@ class Bridge:
                     )
                 if context and not any(context.values()):
                     context = None
+                if not handle and self.orchestrator and self.orchestrator.fir_context and not self.orchestrator.awaiting_fir:
+                    context = {**(context or {"messages": []}), "fir_context": self.orchestrator.fir_context}
                 log("voice_initialization", self.session.session_id, request_id=self.request_id,
                     stage="gemini_connect", outcome="started", elapsed_ms=0)
                 async with self.service.connect(self.session.language, handle, context=context) as connection:
@@ -534,6 +539,8 @@ class Bridge:
                                   workflow_writes_configured=get_settings().workflow_writes_enabled)
                         self.workflow()
                         if self.orchestrator:
+                            if self.orchestrator.fir_context:
+                                self.emit("fir.context", **self.orchestrator.fir_context)
                             self.orchestrator.restore_evidence_events()
                         self.initialized.set()
                         log("voice_initialization", self.session.session_id, request_id=self.request_id,
@@ -641,7 +648,9 @@ class Bridge:
                             if result["ok"]:
                                 result = {"ok": False, "code": exc.detail["code"].upper()}
                     fields = {"document_id": result["document_id"]} if result.get("code") == "FIR_APPLICATION_REQUIRED" else {}
-                    if (tool in ("select_case", "get_latest_diary") and
+                    if tool in ("get_uploaded_firs", "search_uploaded_fir", "select_fir_document") or (
+                            tool == "generate_case_diary" and "firs" in result) or (
+                            tool in ("select_case", "get_latest_diary") and
                             (result["ok"] or "pdf_revision" in result)) or (
                             tool == "get_case_diaries" and "case_pdf_url" in result):
                         fields["result"] = result

@@ -123,6 +123,42 @@ receive(evidenceSession, { type: 'evidence.upload.status', request_id: requestId
 assert.equal(document.getElementById('evidence-files').disabled, true);
 assert.equal(evidenceSession.documentId, documentId);
 
+const description = document.getElementById('evidence-description');
+const category = document.getElementById('evidence-category');
+const files = document.getElementById('evidence-files');
+const submitted = [];
+context.AbortController = AbortController;
+context.FormData = class {
+  constructor() { this.parts = []; }
+  append(key, value) { this.parts.push([key, value]); }
+};
+context.fetch = (url, options) => {
+  submitted.push(options.body.parts);
+  return new Promise(() => {});
+};
+for (const [i, edit] of ['Officer edit', ''].entries()) {
+  const request = { type: 'evidence.upload.request', upload_kind: 'evidence',
+    request_id: 'b55ce045-74b6-4da2-b60d-c90ef25ed73' + (i + 1),
+    conversation_id: conversation, case_id: evidenceCase, method: 'POST',
+    path: '/python/api/' + evidenceCase + '/evidence/upload', file_field: 'files',
+    category_field: 'evidence_category', description_field: 'description',
+    description: 'निरीक्षण की रिपोर्ट', evidence_category: 'PDF_REPORT' };
+  receive(evidenceSession, request);
+  assert.equal(description.value, request.description);
+  assert.equal(category.value, 'PDF_REPORT');
+  assert.equal(files.accept, '.pdf');
+  description.value = edit;
+  receive(evidenceSession, { ...request, type: 'upload_required' });
+  assert.equal(description.value, edit);
+  files.files = [{ name: 'a.pdf', size: 50 }, { name: 'b.pdf', size: 100 }];
+  document.getElementById('evidence-send').onclick();
+  document.getElementById('evidence-send').onclick();
+  assert.equal(submitted.length, i + 1);
+  assert.deepEqual(submitted[i].filter(([key]) => key === 'description'), [['description', edit]]);
+  assert.deepEqual(submitted[i].filter(([key]) => key === 'evidence_category'),
+    [['evidence_category', 'PDF_REPORT'], ['evidence_category', 'PDF_REPORT']]);
+}
+
 const renderDiary = vm.runInContext('diary', context);
 const applyPdfSnapshot = vm.runInContext('applyPdfSnapshot', context);
 const pdf = document.getElementById('pdf');

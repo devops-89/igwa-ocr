@@ -652,6 +652,42 @@ def test_workflow_case_selection_requires_disambiguation(flow, mongo, monkeypatc
 
     asyncio.run(run())
 
+def test_voice_evidence_defaults_replay_scope_and_expiration(flow, mongo):
+    user, cid, case, foreign, _, _, _, _, events, build = flow
+    name = "request_evidence_upload"
+    draft = {"case_id": case, "description": "क" * 2000, "evidence_category": "VIDEO"}
+
+    async def run():
+        _, tool = build()
+        for i, invalid in enumerate(({"description": "क" * 2001}, {"evidence_category": "IMAGE"})):
+            assert (await tool.execute(str(i), name, {**draft, **invalid}))["code"] == "INVALID_ARGUMENTS"
+        assert (await tool.execute("foreign", name, {**draft, "case_id": foreign}))["code"] == "RESOURCE_NOT_FOUND"
+        assert not events
+        first = await tool.execute("create", name, draft)
+        assert first["status"] == "pending" and not first["verified"] and "description" not in first
+        kind, payload = events[-1]
+        assert kind == "evidence.upload.request" and payload["description"] == draft["description"]
+        again = await tool.execute("again", name, {"case_id": case, "description": "Replacement"})
+        assert again["request_id"] == first["request_id"] and events[-1] == (kind, payload)
+        resumed, executor = build()
+        await resumed.restore(user, transcript_service.open_conversation(user, cid))
+        resumed.restore_evidence_events()
+        assert events[-1] == (kind, payload)
+        mongo.conversations.update_one({"_id": ObjectId(cid)}, {"$set": {
+            "voice_workflow.evidence_upload.expires_at": workflow.evidence.utcnow() - workflow.evidence.TTL,
+        }})
+        expired = await executor.execute("status", "get_evidence_upload_status", {})
+        assert expired["code"] == "EVIDENCE_REQUEST_EXPIRED" and not expired["verified"]
+        await resumed.restore(user, transcript_service.open_conversation(user, cid))
+        resumed.restore_evidence_events()
+        assert events[-1][0] == "evidence.upload.status" and "description" not in events[-1][1]
+        fresh = await executor.execute("fresh", name, {"case_id": case})
+        assert fresh["request_id"] != first["request_id"]
+        assert events[-1][1]["description"] is None and events[-1][1]["evidence_category"] is None
+
+    asyncio.run(run())
+
+
 def test_response_forwarding_read_bridge(flow):
     _, _, case, other, _, _, state, _, _, build = flow
     orchestration, executor = build()

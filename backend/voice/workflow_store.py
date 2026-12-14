@@ -11,18 +11,25 @@ from backend.history_service import _repo, resolve_conversation
 from backend.service import APIError
 
 
-def save_context(user, conversation_id, values, *, revise_pdfs=False):
+def save_context(user, conversation_id, values, *, revise_pdfs=False, expected_document=..., expected_case=...):
     with db_errors():
         repo = _repo()
         doc = resolve_conversation(repo, user, conversation_id)
         update = {"$set": {f"voice_workflow.{key}": value for key, value in values.items()}}
         if revise_pdfs:
             update["$inc"] = {"voice_workflow.pdf_revision": 1}
+        scope = {"_id": doc["_id"], "user_id": user.user_id, "is_deleted": False}
+        if expected_document is not ...:
+            scope["voice_workflow.document_id"] = expected_document
+        if expected_case is not ...:
+            scope["case_id"] = expected_case
         updated = repo.conversations.find_one_and_update(
-            {"_id": doc["_id"], "user_id": user.user_id, "is_deleted": False}, update,
+            scope, update,
             projection={"voice_workflow.pdf_revision": 1}, return_document=ReturnDocument.AFTER,
         )
         if updated is None:
+            if expected_document is not ...:
+                raise APIError(409, "fir_changed", "The selected FIR changed.")
             raise APIError(404, "conversation_not_found", "Conversation not found.")
         return updated.get("voice_workflow", {}).get("pdf_revision")
 

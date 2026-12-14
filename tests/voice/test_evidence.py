@@ -17,7 +17,8 @@ from tests.voice.test_voice_routes import FakeLive, receive_until, voice
 LIVE = "ws://127.0.0.1:8020" + BASE + "/live"
 
 
-@pytest.mark.parametrize("variant", ["image", "pdf", "multi", "cancel", "failure", "old_receipt", "case_pdf_failed"])
+@pytest.mark.parametrize("variant", ["image", "pdf", "multi", "cancel", "failure", "old_receipt", "case_pdf_failed",
+                                     "edited", "removed", "empty", "expired"])
 def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monkeypatch, variant):
     client, _ = browser
     monkeypatch.setenv("VOICE_ENABLE_REAL_READ_TOOLS", "true")
@@ -31,6 +32,20 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
     posts = []
     cues = []
     requested = False
+    defaults = {
+        "image": ("घटनास्थल के मुख्य द्वार की तस्वीर।", "PHOTOGRAPH"),
+        "pdf": ("Copy of the inspection report.", "PDF_REPORT"),
+        "multi": ("Attachments from the inspection.", None),
+        "edited": ("Original wording", "PHOTOGRAPH"),
+        "removed": ("Remove before submission", "PHOTOGRAPH"),
+    }
+    description, category = defaults.get(variant, (None, None))
+    args = {"case_id": case}
+    if description:
+        args["description"] = description
+    if category:
+        args["evidence_category"] = category
+    final_text = {"edited": "Officer's edit", "removed": "", "empty": ""}.get(variant, description or "Exhibit")
 
     class Provider(FakeLive):
         async def receive(self, connection):
@@ -38,7 +53,7 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
             if not requested:
                 requested = True
                 yield types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[
-                    types.FunctionCall(id="evidence-request", name="request_evidence_upload", args={"case_id": case}),
+                    types.FunctionCall(id="evidence-request", name="request_evidence_upload", args=args),
                 ]))
             await asyncio.Future()
 
@@ -69,7 +84,7 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
     async def forward(method, base, path, *, token, timeout, data, files):
         assert method == "POST" and path == f"/python/api/{case}/evidence/upload"
         assert token == client.alice["Authorization"].split()[-1]
-        assert data["conversation_id"] == cid and data["description"] == "Exhibit"
+        assert data["conversation_id"] == cid and data["description"] == final_text
         assert data["evidence_category"] == [part[3] for part in parts]
         assert [(field, name, file.read(), mime) for field, (name, file, mime) in files] == [
             ("files", name, contents, mime) for name, contents, mime, _ in parts
@@ -99,9 +114,30 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
         initialize(socket, client.alice["Authorization"], writes=True)
         cid = receive_until(socket, "session.started")["conversation_id"]
         event = receive_until(socket, "upload_required")
+        assert receive_until(socket, "evidence.upload.request") == {**event, "type": "evidence.upload.request"}
+        assert event["description"] == description and event["evidence_category"] == category
         assert event["upload_kind"] == "evidence" and event["file_field"] == "files"
         assert event["category_field"] == "evidence_category" and event["conversation_id"] == cid
         req = event["request_id"]
+        saved = mongo.conversations.find_one({"_id": ObjectId(cid), "user_id": owner})["voice_workflow"]["evidence_upload"]
+        assert saved["case_id"] == case and saved["request_id"] == req
+        assert saved["description"] == description and saved["evidence_category"] == category
+        assert client.get(f"{BASE}/context/{cid}", headers=client.bob).status_code == 404
+        pending = client.get(f"{BASE}/context/{cid}", headers=client.alice).json()["evidence_upload"]
+        assert pending["description"] == description and pending["evidence_category"] == category
+        if variant == "expired":
+            mongo.conversations.update_one({"_id": ObjectId(cid)}, {"$set": {
+                "voice_workflow.evidence_upload.expires_at": utcnow() - workflow.evidence.TTL,
+            }})
+            expired = client.post(f"{BASE}/evidence/{cid}/{case}/{req}", headers={**client.alice, "Origin": ORIGIN},
+                                  files={"files": ("photo.png", b"sample", "image/png")},
+                                  data={"evidence_category": "PHOTOGRAPH"})
+            assert expired.status_code == 409 and not posts
+            outcome = client.get(f"{BASE}/context/{cid}", headers=client.alice).json()["evidence_upload"]
+            assert outcome["code"] == "EVIDENCE_REQUEST_EXPIRED" and not outcome["verified"]
+            assert "description" not in outcome and "evidence_category" not in outcome
+            socket.send_json({"type": "session.end"})
+            return
         if variant in ("cancel", "failure"):
             socket.send_json({"type": "evidence.upload.failed", "request_id": req,
                               "reason": "cancelled" if variant == "cancel" else "upload_error"})
@@ -116,8 +152,15 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
             }})
             uri = f"{BASE}/evidence/{cid}/{case}/{req}"
             submission = {"files": [("files", (name, content, mime)) for name, content, mime, _ in parts],
-                          "data": {"evidence_category": [part[3] for part in parts], "description": "Exhibit",
+                          "data": {"evidence_category": [part[3] for part in parts], "description": final_text,
                                    "conversation_id": str(ObjectId())}}
+            if variant == "empty":
+                submission["data"].pop("description")
+            if variant == "image":
+                for invalid in ({"description": "a" * 2001}, {"evidence_category": ["PICTURE"]}):
+                    response = client.post(uri, headers={**client.alice, "Origin": ORIGIN},
+                                           files=submission["files"], data={**submission["data"], **invalid})
+                    assert response.status_code == 422 and not posts
             assert client.post(uri, headers={**client.bob, "Origin": ORIGIN}, **submission).status_code == 404
             result = client.post(uri, headers={**client.alice, "Origin": ORIGIN}, **submission)
             assert result.status_code == (502 if variant == "case_pdf_failed" else 200), result.text
@@ -126,6 +169,7 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
             ids = [row["evidenceId"] for row in result.json()["evidence"]]
             socket.send_json({"type": "evidence.upload.completed", "request_id": req, "evidence_ids": ids})
             outcome = receive_until(socket, "evidence.upload.status")
+            assert "description" not in outcome and "description_saved" not in outcome
             assert outcome["verified"] is (variant != "old_receipt")
             if outcome["verified"]:
                 assert outcome["count"] == len(parts) and outcome["evidence_ids"] == ids
@@ -147,6 +191,8 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
     context = client.get(f"{BASE}/context/{cid}", headers=client.alice).json()
     assert context["evidence_upload"]["request_id"] == req
     assert context["evidence_upload"]["status"] == outcome["status"]
+    terminal = mongo.conversations.find_one({"_id": ObjectId(cid)})["voice_workflow"]["evidence_upload"]
+    assert "description" not in terminal and "evidence_category" not in terminal
     assert any("evidence.upload.status" in cue for cue in cues)
     assert all(cumulative not in cue for cue in cues)
     if outcome["verified"]:

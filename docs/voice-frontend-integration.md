@@ -135,6 +135,42 @@ Send the entire selected set of up to five distinct PDFs. A successful `ocr.atta
 
 `ocr.attached` reports the current OCR and metadata status. Poll authenticated `GET /python/ocr/{document_id}/metadata` for updates to `metadata_status` or rebind to refresh the snapshot. OCR text can be available while metadata extraction is pending. The assistant searches and retrieves bounded pages from the complete text. Use the existing full OCR GET endpoint for document rendering.
 
+### Restore or select an uploaded FIR
+
+Send the existing `conversation_id` in `session.start` to resume a conversation. Wait for `session.started` and handle the optional `fir.context` event. The server rechecks the selected record using an authenticated OCR read. If the conversation has no saved selection, only an unambiguous record from that conversation can be restored automatically. No PDF upload or OCR processing request is needed.
+
+Example of a revalidated selection
+
+```json
+{
+  "type": "fir.context",
+  "ok": true,
+  "verified": true,
+  "document_id": "a55ce045-74b6-4da2-b60d-c90ef25ed730",
+  "status": "READY",
+  "fir_number": "86/2024",
+  "police_station": "Station",
+  "district": "District",
+  "fir_date": "2024-08-19",
+  "ocr_status": "completed",
+  "metadata_status": "completed",
+  "metadata_code": null,
+  "page_count": 2,
+  "text_char_count": 1520,
+  "document_type": "FIR",
+  "classification": "FIR",
+  "qna_ready": true,
+  "diary_eligible": true,
+  "diary_code": null
+}
+```
+
+Use `verified` for FIR classification, `qna_ready` for readable text and `diary_eligible` for the original metadata and application checks. The server rechecks the record and active case before preparing a write. A missing or temporarily unavailable document can produce just `ok: false` and a `code`. Clear stale readiness. For `OCR_PENDING` or `OCR_SERVICE_UNAVAILABLE`, retry a read later. For `OCR_METADATA_UNAVAILABLE`, explain the metadata problem. For `OCR_DOCUMENT_NOT_FOUND`, ask which record the user wants to use. No error triggers an automatic upload.
+
+In a new conversation the user can ask for an existing FIR by number. Gemini calls `get_uploaded_firs`, `search_uploaded_fir` or `select_fir_document`. These are server tools, not WebSocket controls. List and search results appear in `tool_completed.result.firs` with `has_more` and `ambiguous`. Search accepts an FIR number such as `86/24` and optional `police_station`, `district` and `fir_date`. For `FIR_AMBIGUOUS`, let the user narrow the matches by voice before selecting. A selection updates `fir.context` and the authorized OCR response is available in `tool_completed.result.api_response`. An optional `existing_case_id` indicates a verified document link and does not bind the conversation.
+
+Keep the active conversation ID. Discard pending confirmations on disconnect. Always require a new `confirmation_required` and explicit client approval for a new write. When a verified existing diary is returned with `diary_reused: true`, display it without announcing a new creation.
+
 ### Verified FIR for the Case Diary workflow
 
 1. When the user asks to upload by voice, wait for `upload_required`. To start from an upload button, send `{"type":"fir.upload.request"}` and wait for the same event.
@@ -253,7 +289,28 @@ Wait for `fir.application.result` with `ok: true`, then ask the officer to reque
 
 Keep evidence picker state separate from FIR state. Maintain the evidence request ID, selected case, files, matching categories, and outcome independently of the active FIR document ID.
 
-1. When the officer asks to attach evidence, the assistant resolves the existing owned case. Render any `case_selection_required` candidates and wait for selection. The server then sends `upload_required` with `upload_kind: "evidence"`, `request_id` (UUID), `case_id`, `conversation_id`, `method: "POST"`, `path: "/python/api/{case_id}/evidence/upload"`, `file_field: "files"`, `category_field: "evidence_category"`, and `description_field: "description"`. The Diary service selects or creates the applicable diary for the upload.
+Example request with spoken defaults
+
+```json
+{
+  "type": "evidence.upload.request",
+  "upload_kind": "evidence",
+  "request_id": "b55ce045-74b6-4da2-b60d-c90ef25ed730",
+  "case_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+  "conversation_id": "0123456789abcdef01234567",
+  "method": "POST",
+  "path": "/python/api/aaaaaaaaaaaaaaaaaaaaaaaa/evidence/upload",
+  "file_field": "files",
+  "category_field": "evidence_category",
+  "description_field": "description",
+  "description": "घटनास्थल के मुख्य द्वार की तस्वीर।",
+  "evidence_category": "PHOTOGRAPH"
+}
+```
+
+Submit the final edited description once for the entire batch. If the user cleared it, omit it or send an empty value. The verified batch status confirms evidence addition only. Claim a description was saved only when the service confirms its actual value.
+
+1. When the officer asks to attach evidence, the assistant resolves the existing owned case. Render any `case_selection_required` candidates and wait for selection. Handle both `upload_required` with `upload_kind: "evidence"` and `evidence.upload.request`. Both events carry the same request. Validate the active conversation and case and open **one picker per request ID**. On first receipt, prefill an editable description and category from the nullable `description` and `evidence_category` fields. Preserve edits, including an empty description, on duplicate events and reconnects. Clear defaults for a new request. Pending requests expire after ten minutes. Supported categories are `PHOTOGRAPH`, `PDF_REPORT`, `DOCUMENT`, `VIDEO`, `AUDIO` and `OTHER`. The Diary service selects or creates the applicable diary for the upload.
 2. After the officer selects files and presses **Upload evidence**, send an authenticated multipart POST to the configured **Diary service**, with the current `conversation_id` form field. Repeat `files` and `evidence_category` one time per file, in the same order. `description` is optional and limited to 2,000 characters. The service allows up to 10 files per batch, 50 MiB per file and 100 MiB total. Keep the same request ID for the attempt in the app. In the development dashboard the same-origin proxy forwards this multipart request to Diary.
 3. Check that the HTTP response identifies the same `case_id` and `conversation_id`, and that `evidence` contains one `evidenceId` per submitted file. A structured HTTP 502 can mean the evidence was saved but PDF publication failed. When that response includes matching IDs, submit them for verification just as for a successful response. Send `{"type":"evidence.upload.completed","request_id":"<request-uuid>","evidence_ids":["<evidenceId>"]}` to Voice. Evidence IDs are distinct from OCR document UUIDs.
 4. On file selection cancellation, send `{"type":"evidence.upload.failed","request_id":"<request-uuid>","reason":"cancelled"}`. Use `upload_error` for a definitive upload error. Use `outcome_unknown` when a submitted request is interrupted, times out, or has an ambiguous response. Check the evidence list and status before attempting another upload. Disable repeat submissions while the request is in flight. Diary deduplicates identical submitted batches.
@@ -316,7 +373,7 @@ Every JSON message is an object with a string `type`. Request fields are closed.
 | `workflow.changed` | `state: "NO_FIR"/"FIR_UPLOADED"/"DIARY_GENERATED"`, `document_id: string/null`, `case_id: string/null`. |
 | `tool_started`, `tool_completed` | `tool: string`. Completion adds `ok: bool` and `code: string/null`, with optional `document_id: string` and `result: object` for applicable workflow tools. |
 | `case_selection_required` | `cases: object[]`. Each candidate includes `id` and can include display metadata such as title and FIR number. Ask the user to choose by voice or typed message. |
-| `upload_required` | `upload_kind: "fir"/"evidence"`, `method: "POST"`, `path`, `conversation_id` and `file_field` strings. FIR adds `timeout_seconds` number. Evidence adds `request_id`, `case_id`, `category_field` and `description_field` strings. |
+| `upload_required`, `evidence.upload.request` | `upload_kind: "fir"/"evidence"`, `method: "POST"`, `path`, `conversation_id` and `file_field` strings. FIR uses only `upload_required` and adds `timeout_seconds`. Evidence uses both event names with one `request_id`, `case_id`, `category_field`, `description_field`, and nullable `description` and `evidence_category` defaults. |
 | `upload_completed`, `ocr_processing`, `ocr_completed` | `document_id` plus available diagnostics `ocr_status`, `metadata_status`, `metadata_code`, `document_type`, `classification` and `diary_code` strings or null, `page_count: int/null`, `text_char_count: int`, `qna_ready` and `diary_eligible` booleans. Optional `missing_fields` and `invalid_fields` string arrays. `ocr_completed` also carries `status: string` and `ready: bool`. |
 | `confirmation_required` | `confirmation_id: string`, `operation: "generate_case_diary"/"add_case_progress"/"lock_diary"`, `preview: object`, `expires_in_seconds: int`, and `verified_document_id: string` for generation. |
 | `workflow.result` | `operation: string/null` and `result: object` containing `ok: bool`, optional `code: string` and operation-specific details. |

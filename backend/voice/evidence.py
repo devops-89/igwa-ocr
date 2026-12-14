@@ -15,18 +15,24 @@ from backend.service import APIError
 from backend.voice import api_client
 
 CATEGORY_VALUES = ("PHOTOGRAPH", "PDF_REPORT", "DOCUMENT", "VIDEO", "AUDIO", "OTHER")
+DESCRIPTION_LIMIT = 2000
 TTL = timedelta(minutes=10)
 ROOT = "/python/api"
+
+
+def picker_defaults(state):
+    return {"description": state.get("description"), "evidence_category": state.get("evidence_category")}
 
 
 def request_event(state, conversation_id):
     case_id = state["case_id"]
     return {"upload_kind": "evidence", "request_id": state["request_id"], "case_id": case_id,
             "conversation_id": conversation_id, "method": "POST", "path": f"{ROOT}/{case_id}/evidence/upload",
-            "file_field": "files", "category_field": "evidence_category", "description_field": "description"}
+            "file_field": "files", "category_field": "evidence_category", "description_field": "description",
+            **picker_defaults(state)}
 
 
-def create_request(user, conversation_id, case_id):
+def create_request(user, conversation_id, case_id, *, description=None, evidence_category=None):
     with db_errors():
         repo = _repo()
         doc = resolve_conversation(repo, user, conversation_id)
@@ -36,16 +42,18 @@ def create_request(user, conversation_id, case_id):
         key = "voice_workflow.evidence_upload"
         now = utcnow()
         state = {"request_id": str(uuid4()), "case_id": case_id, "status": "pending",
+                 "description": description or None, "evidence_category": evidence_category,
                  "requested_at": now, "expires_at": now + TTL, "first_sequence": doc.get("next_sequence", 1)}
         result = repo.conversations.update_one(
-            {**scope, "$or": [{f"{key}.status": {"$ne": "pending"}}, {f"{key}.expires_at": {"$lte": now}}]},
+            {**scope, "case_id": {"$in": [None, case_id]},
+             "$or": [{f"{key}.status": {"$ne": "pending"}}, {f"{key}.expires_at": {"$lte": now}}]},
             {"$set": {key: state}},
         )
         if result.matched_count:
             return state
-        current = repo.conversations.find_one(scope, {key: 1})
+        current = repo.conversations.find_one({**scope, "case_id": {"$in": [None, case_id]}}, {key: 1})
         saved = ((current or {}).get("voice_workflow") or {}).get("evidence_upload")
-        if not saved or saved["case_id"] != case_id:
+        if not saved or saved["case_id"] != case_id or public_state(saved)["status"] != "pending":
             raise APIError(409, "evidence_upload_pending", "Finish or cancel the pending evidence upload.")
         return saved
 
@@ -59,10 +67,14 @@ def update_request(user, conversation_id, request_id, statuses, **fields):
         repo = _repo()
         doc = resolve_conversation(repo, user, conversation_id)
         key = "voice_workflow.evidence_upload"
+        changes = {"$set": {f"{key}.{name}": value for name, value in fields.items()}}
+        if fields.get("status") in ("completed", "cancelled", "failed", "unverified"):
+            # The officer may have edited or removed the draft before submitting.
+            changes["$unset"] = {f"{key}.description": "", f"{key}.evidence_category": ""}
         return bool(repo.conversations.update_one(
             {"_id": doc["_id"], "user_id": user.user_id, "is_deleted": False,
              f"{key}.request_id": request_id, f"{key}.status": {"$in": statuses}},
-            {"$set": {f"{key}.{name}": value for name, value in fields.items()}},
+            changes,
         ).matched_count)
 
 
