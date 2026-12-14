@@ -118,5 +118,5 @@ def without_pdf_urls(result):
         return [without_pdf_urls(item) for item in result]
     if isinstance(result, dict):
         return {key: without_pdf_urls(value) for key, value in result.items()
-                if key not in PDF_URL_FIELDS and key != "pdf_url_hash"}
+                if key not in PDF_URL_FIELDS and key != "pdf_url_hash" and not key.startswith("api_response")}
     return result

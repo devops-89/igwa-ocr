@@ -20,6 +20,7 @@ from backend.service import APIError
 from backend.voice import transcript_service
 from backend.voice.attachments import jpeg_bytes
 from backend.voice.diary_result import url_hash, without_pdf_urls
+from backend.voice.forwarding import collect_reads, frontend_result, normalized_result
 from backend.voice.function_tools import failure
 from backend.voice.real_tools import READ_TOOLS, RealReads
 from backend.voice.rate_limit import ConnectionLimits, TokenBucket
@@ -382,6 +383,7 @@ class Bridge:
                     control.confirmation_id, control.type == "workflow.confirm", control.payload,
                 )
                 self.emit("workflow.result", operation=operation, result=result)
+                result = normalized_result(result)
                 event = {"generate_case_diary": "diary_generated", "add_case_progress": "progress_added",
                          "lock_diary": "diary_locked"}.get(operation)
                 if result["ok"] and event:
@@ -629,7 +631,8 @@ class Bridge:
                 if self.orchestrator:
                     tool = call.name if call.name in WORKFLOW_TOOLS or call.name in READ_TOOLS else "unknown"
                     self.emit("tool_started", tool=tool)
-                result = await self.executor.execute(call.id, call.name or "", call.args or {})
+                with collect_reads() as reads:
+                    result = await self.executor.execute(call.id, call.name or "", call.args or {})
                 if self.orchestrator:
                     if self.session.case_id != self.orchestrator.context.get("case_id"):
                         try:
@@ -642,6 +645,8 @@ class Bridge:
                             (result["ok"] or "pdf_revision" in result)) or (
                             tool == "get_case_diaries" and "case_pdf_url" in result):
                         fields["result"] = result
+                    if result["ok"] and reads:
+                        fields["result"] = frontend_result(result, reads[0] if len(reads) == 1 else reads)
                     self.emit("tool_completed", tool=tool, ok=result["ok"], code=result.get("code"), **fields)
                     if call.name not in WORKFLOW_TOOLS and result.get("code") == "CASE_AMBIGUOUS":
                         self.emit("case_selection_required", cases=result.get("cases", []))
@@ -721,7 +726,8 @@ class Bridge:
                 log("user_speech_detected", session.session_id)
                 if self.user_end is None:
                     self.set_user_speaking(True)
-            if item := session.transcript(role, transcription.text or "", final=bool(transcription.finished)):
+            if item := session.transcript(role, transcription.text or "", final=bool(transcription.finished),
+                                          spoken=role == "user"):
                 self.outbound.put(item)
                 if item["is_final"]:
                     if role == "user":
@@ -758,7 +764,7 @@ class Bridge:
         if content.turn_complete:
             if session.assistant_speaking:
                 self.emit("assistant.audio_complete", generation=self.generation)
-            if item := session.transcript("user", "", final=True):
+            if item := session.transcript("user", "", final=True, spoken=True):
                 self.outbound.put(item)
                 self.finish_transcript(item)
             if item := session.transcript("assistant", "", final=True):

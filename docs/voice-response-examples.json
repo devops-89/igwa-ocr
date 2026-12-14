@@ -1,0 +1,181 @@
+[
+  {
+    "type": "workflow.result",
+    "operation": "generate_case_diary",
+    "result": {
+      "ok": true,
+      "diary_id": "6b1f8aabb316bce021a4dc02",
+      "is_locked": false,
+      "case_id": "6b1f8aabb316bce021a4dc00",
+      "status": "OPEN",
+      "diary_status": "OPEN",
+      "pdf_status": "current",
+      "diary_pdf_url": "https://example.invalid/diary.pdf",
+      "pdf_url": "https://example.invalid/diary.pdf",
+      "pdf_url_hash": "0751144ca6b871fb3ca8eca2c9321d72152a51f671b2b2365382a15a4d280382",
+      "case_pdf_url": null,
+      "case_pdf_status": "outdated",
+      "pdf_download_url": null,
+      "download_url": null,
+      "diary_reused": false,
+      "pdf_revision": 1,
+      "api_response": {
+        "success": true,
+        "case_id": "6b1f8aabb316bce021a4dc00",
+        "diary_id": "6b1f8aabb316bce021a4dc02",
+        "conversation_id": "6b1f8aabb316bce021a4dbff",
+        "diary_pdf_url": "https://example.invalid/diary.pdf",
+        "pdf_status": "current",
+        "db_saved": true,
+        "case_diary": {
+          "entries": [
+            {
+              "markdown": "Full diary"
+            }
+          ]
+        }
+      },
+      "api_response_source": "downstream"
+    }
+  },
+  {
+    "type": "workflow.result",
+    "operation": "add_case_progress",
+    "result": {
+      "ok": true,
+      "diary_id": "6b1f8aabb316bce021a4dc02",
+      "is_locked": false,
+      "case_id": "6b1f8aabb316bce021a4dc00",
+      "status": "OPEN",
+      "diary_status": "OPEN",
+      "pdf_status": "current",
+      "diary_pdf_url": "https://example.invalid/diary.pdf",
+      "pdf_url": "https://example.invalid/diary.pdf",
+      "pdf_url_hash": "0751144ca6b871fb3ca8eca2c9321d72152a51f671b2b2365382a15a4d280382",
+      "case_pdf_url": null,
+      "case_pdf_status": "outdated",
+      "pdf_download_url": null,
+      "download_url": null,
+      "entry_id": "6b1f8aabb316bce021a4dc04",
+      "pdf_revision": 2,
+      "api_response": {
+        "success": true,
+        "case_id": "6b1f8aabb316bce021a4dc00",
+        "diary_id": "6b1f8aabb316bce021a4dc02",
+        "conversation_id": "6b1f8aabb316bce021a4dbff",
+        "diary_pdf_url": "https://example.invalid/diary.pdf",
+        "pdf_status": "current",
+        "entry_id": "6b1f8aabb316bce021a4dc04"
+      },
+      "api_response_source": "downstream"
+    }
+  },
+  {
+    "type": "workflow.result",
+    "operation": "add_case_progress",
+    "result": {
+      "ok": true,
+      "diary_id": "6b1f8aabb316bce021a4dc02",
+      "is_locked": false,
+      "case_id": "6b1f8aabb316bce021a4dc00",
+      "status": "OPEN",
+      "diary_status": "OPEN",
+      "pdf_status": null,
+      "diary_pdf_url": null,
+      "pdf_url": null,
+      "pdf_url_hash": null,
+      "case_pdf_url": null,
+      "case_pdf_status": "outdated",
+      "pdf_download_url": null,
+      "download_url": null,
+      "entry_id": "6b1f8aabb316bce021a4dc04",
+      "duplicate": true,
+      "pdf_revision": 3,
+      "api_response": {
+        "diary_id": "6b1f8aabb316bce021a4dc02",
+        "is_locked": false
+      },
+      "api_response_source": "verified_existing_diary"
+    }
+  },
+  {
+    "type": "workflow.result",
+    "operation": "lock_diary",
+    "result": {
+      "ok": true,
+      "diary_id": "6b1f8aabb316bce021a4dc02",
+      "is_locked": true,
+      "case_id": "6b1f8aabb316bce021a4dc00",
+      "status": "LOCKED",
+      "diary_status": "LOCKED",
+      "pdf_status": "current",
+      "diary_pdf_url": "https://example.invalid/diary.pdf",
+      "pdf_url": "https://example.invalid/diary.pdf",
+      "pdf_url_hash": "0751144ca6b871fb3ca8eca2c9321d72152a51f671b2b2365382a15a4d280382",
+      "case_pdf_url": null,
+      "case_pdf_status": "outdated",
+      "pdf_download_url": null,
+      "download_url": null,
+      "pdf_revision": 4,
+      "api_response": {
+        "success": true,
+        "case_id": "6b1f8aabb316bce021a4dc00",
+        "diary_id": "6b1f8aabb316bce021a4dc02",
+        "conversation_id": "6b1f8aabb316bce021a4dbff",
+        "diary_pdf_url": "https://example.invalid/diary.pdf",
+        "pdf_status": "current",
+        "is_locked": true
+      },
+      "api_response_source": "downstream"
+    }
+  },
+  {
+    "type": "workflow.result",
+    "operation": "add_case_progress",
+    "result": {
+      "ok": false,
+      "code": "WRITE_OUTCOME_UNKNOWN"
+    }
+  },
+  {
+    "type": "tool_completed",
+    "tool": "get_latest_diary",
+    "ok": true,
+    "code": null,
+    "result": {
+      "ok": true,
+      "case_id": "6b1f8aacb316bce021a4dc21",
+      "diary": {
+        "diary_id": "6b1f8aacb316bce021a4dc23",
+        "is_locked": false,
+        "case_id": "6b1f8aacb316bce021a4dc21",
+        "status": "OPEN",
+        "diary_status": "OPEN",
+        "pdf_status": null,
+        "diary_pdf_url": null,
+        "pdf_url": null,
+        "pdf_url_hash": null,
+        "case_pdf_url": null,
+        "case_pdf_status": "outdated",
+        "download_url": null,
+        "pdf_revision": 1
+      },
+      "progress_target": "date_appropriate_diary",
+      "api_response": {
+        "diaries": [
+          {
+            "diary_id": "6b1f8aacb316bce021a4dc23",
+            "is_locked": false
+          }
+        ]
+      },
+      "api_response_source": "downstream"
+    }
+  },
+  {
+    "type": "tool_completed",
+    "tool": "get_latest_diary",
+    "ok": false,
+    "code": "RESOURCE_NOT_FOUND"
+  }
+]

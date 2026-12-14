@@ -63,7 +63,9 @@ class GeminiLiveService:
             context_window_compression={"sliding_window": {}},
         )
         if s.enable_transcription:
-            config.input_audio_transcription = types.AudioTranscriptionConfig()
+            hints = {"hi": ["hi-IN", "en-IN"], "hinglish": ["hi-IN", "en-IN"],
+                     "en": ["en-IN", "hi-IN"]}
+            config.input_audio_transcription = types.AudioTranscriptionConfig(language_codes=hints.get(language))
             config.output_audio_transcription = types.AudioTranscriptionConfig()
         if s.enable_session_resumption:
             config.session_resumption = types.SessionResumptionConfig(handle=handle)

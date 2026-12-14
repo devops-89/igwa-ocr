@@ -6,6 +6,7 @@ from typing import Literal
 from uuid import uuid4
 
 from backend.voice.exceptions import VoiceError
+from backend.voice.speech_script import speech_text
 
 
 @dataclass
@@ -13,9 +14,19 @@ class Message:
     role: str
     sequence_number: int
     content: str = ""
+    speech: str = field(default="", repr=False)
 
-    def update(self, fragment: str, final: bool = False, interrupted: bool = False) -> dict:
-        self.content = (self.content + fragment)[:12000]
+    def update(self, fragment: str, final: bool = False, interrupted: bool = False, *, spoken=False) -> dict | None:
+        if spoken:
+            self.speech = (self.speech + fragment)[:12000]
+            display = speech_text(self.speech, final=final)[:12000]
+            if not final and (not display.strip() or display == self.content):
+                return None
+            self.content = display
+            if final:
+                self.speech = ""
+        else:
+            self.content = (self.content + fragment)[:12000]
         return {"type": f"transcript.{self.role}", "text": self.content,
                 "sequence_number": self.sequence_number, "is_final": final, "interrupted": interrupted}
 
@@ -42,7 +53,8 @@ class VoiceSession:
     sequence: int = 0
     pending: dict | None = None
 
-    def transcript(self, role: str, fragment: str, final: bool = False, interrupted: bool = False) -> dict | None:
+    def transcript(self, role: str, fragment: str, final: bool = False, interrupted: bool = False,
+                   *, spoken=False) -> dict | None:
         message = self.partials.get(role)
         if not message:
             if not fragment:
@@ -53,7 +65,8 @@ class VoiceSession:
             self.messages.append(message)
         if final or interrupted:
             self.partials.pop(role)
-        return message.update(fragment, final, interrupted)
+        normalize = spoken and role == "user" and self.language in ("hi", "hinglish", "auto", "en")
+        return message.update(fragment, final, interrupted, spoken=normalize)
 
     def simulate_upload(self) -> None:
         if self.workflow == "NO_FIR":

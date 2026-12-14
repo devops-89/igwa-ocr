@@ -16,6 +16,7 @@ from backend.resource_access import _case_filter, authorize_references
 from backend.service import APIError
 from backend import history_service
 from backend.voice import api_client, transcript_service
+from backend.voice.forwarding import forward_read
 from backend.voice.diary_result import DIARY_FIELDS, case_pdf, diary_records, normalize_diary
 from backend.voice.function_tools import Arguments, Case, Document, Identifier, Pagination, Progress, failure
 from backend.voice.ocr_result import metadata_fields, ocr_text
@@ -280,13 +281,15 @@ class RealReads:
     async def diary_read(self, path, params=None):
         return await api_client.read(self.settings.diary_api_base_url, ROOT + path, self.token, params)
 
-    async def cases(self, page, limit):
+    async def cases(self, page, limit, *, forward=False):
         result = await self.diary_read("/cases", {"page": page, "limit": limit})
         data = rows(result, "data")
         meta = result.get("meta")
         if not isinstance(meta, dict) or type(meta.get("total")) is not int or meta["total"] < 0:
             api_client.missing_fields(["meta.total"])
             raise APIError(503, "tool_response_invalid", "The case count is unavailable.")
+        if forward:
+            forward_read(result)
         return data, meta
 
     async def resolve(self, user, args):
@@ -362,6 +365,7 @@ class RealReads:
                     raise
                 ocr = None
             if ocr:
+                forward_read(ocr)
                 metadata = ocr.get("metadata") or {}
                 if "case_number" in requested and (number := text_value(metadata.get("case_number"))):
                     case["case_number"] = number
@@ -411,6 +415,7 @@ class RealReads:
         offset = args.get("text_offset")
         if result is None:
             result = await self.read_ocr(document_id, linked=linked, excerpt=bool(query) or offset is not None)
+            forward_read(result)
         if not result:
             return failure("OCR_DOCUMENT_NOT_FOUND")
         fields = args.get("fields") or ([] if query else OCR_FIELDS[:7])
@@ -458,6 +463,7 @@ class RealReads:
             scanned += 1
             evidence_ids = await run_in_threadpool(evidence_progress_ids, user.user_id, case_id, diary_id)
             recent = []
+            visible = []
             for item in rows(result, "progress"):
                 if item.get("entry_id") in evidence_ids:
                     continue
@@ -466,6 +472,7 @@ class RealReads:
                     continue
                 if item.get("case_id") != case_id or item.get("diary_id") != diary_id:
                     continue
+                visible.append(item)
                 created = timestamp(item.get("created_at"))
                 row = select_fields(item, "entry_id", "para_number", "description", "activity_date",
                                     "activity_time", "action_location", text_limit=1600)
@@ -480,6 +487,7 @@ class RealReads:
                 elif len(description) > 1600:
                     row["description_truncated"] = True
                 recent.append((created, row))
+            forward_read({**result, "progress": visible})
             # The API returns ascending entryNumber. Preserve that order as the tie breaker.
             recent.reverse()
             if recent and all(created is not None for created, _ in recent):
@@ -506,7 +514,7 @@ class RealReads:
         if name == "get_ocr_document":
             return await self.ocr_document(user, args)
         if name == "get_cases":
-            data, meta = await self.cases(args["page"], args["limit"])
+            data, meta = await self.cases(args["page"], args["limit"], forward=True)
             return {"ok": True, "cases": [
                 select_fields(row, "id", "status", "title", "firNumber", "createdAt")
                 for row in data[:args["limit"]]
@@ -525,6 +533,9 @@ class RealReads:
         if name == "get_case_evidence":
             result = await self.diary_read(f"/case/{case_id}/evidence")
             evidence = rows(result, "evidence")
+            if result.get("case_id", case_id) != case_id:
+                return failure("TOOL_RESPONSE_INVALID")
+            forward_read(result)
             if args["count_only"]:
                 return {"ok": True, "case_id": case_id, "count": len(evidence)}
             start, limit = args["offset"], args["limit"]
@@ -536,6 +547,10 @@ class RealReads:
             ], "has_more": start + limit < len(evidence)}
         result = await self.diary_read(f"/case/{case_id}/diaries")
         diaries = list(reversed(diary_records(result, case_id)))
+        if name in ("get_latest_diary", "get_case_diaries"):
+            if result.get("case_id", case_id) != case_id or not isinstance(result.get("diaries"), list):
+                return failure("TOOL_RESPONSE_INVALID")
+            forward_read({**result, "diaries": list(reversed(diaries))})
         if name == "get_latest_diary":
             if not diaries:
                 return failure("DIARY_NOT_FOUND")

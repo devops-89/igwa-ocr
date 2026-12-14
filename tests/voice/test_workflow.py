@@ -85,6 +85,10 @@ def test_write_pdf_matches_exact_affected_rest_row(flow, monkeypatch, operation,
     result = asyncio.run(orchestration.submit(user, action))
     expected = None if variant in ("missing", "failed") else DIARY_PDF
     assert result["ok"] and result["diary_id"] == affected and result["diary_pdf_url"] == expected
+    assert result["api_response"]["diary_id"] == affected
+    assert result["api_response"]["case_pdf_url"] != case_url or case_url is None
+    assert result["api_response_source"] == "downstream"
+    assert "api_response" not in without_pdf_urls(result)
     assert result["pdf_url_hash"] == url_hash(expected)
     assert result["case_pdf_url"] == result["pdf_download_url"] == case_url
     assert lookup_calls == [f"/case/{case}/diaries"] and write_calls == [path]
@@ -224,6 +228,7 @@ def flow(voice, mongo, monkeypatch):
             assert body["application"] == state.get("application", APPLICATION) and body["fIRDate"] == "2026-12-06"
             state["diary"] = True
             response["db_saved"] = True
+            response["case_diary"] = {"entries": [{"markdown": "Full diary", "apiKey": "private"}]}
         elif path.endswith("/progress"):
             response["entry_id"] = str(ObjectId())
         elif path.endswith("/lock"):
@@ -251,7 +256,7 @@ def flow(voice, mongo, monkeypatch):
     "गवाह के बयान दर्ज कइल गइल।",
     "সাক্ষীর বক্তব্য নথিভুক্ত করা হয়েছে।",
 ])
-def test_upload_fir_diary_progress_and_confirmed_lock(flow, progress):
+def test_upload_fir_diary_progress_and_confirmed_lock(flow, progress, mongo):
     user, cid, case, other, doc, foreign, state, requests, events, build = flow
     orchestration, tool = build()
 
@@ -284,6 +289,8 @@ def test_upload_fir_diary_progress_and_confirmed_lock(flow, progress):
         assert result["entry_id"]
         duplicate = await approve("7", "add_case_progress", {"progress": progress.replace(" ", "  ")})
         assert duplicate["entry_id"] == result["entry_id"] and duplicate["duplicate"]
+        assert duplicate["api_response_source"] == "verified_existing_diary"
+        assert duplicate["api_response"]["diary_id"] == result["diary_id"]
         assert len(requests) == 2
 
         reconnected, resumed_tools = build()
@@ -302,6 +309,8 @@ def test_upload_fir_diary_progress_and_confirmed_lock(flow, progress):
         assert (await resumed_tools.execute("9", "lock_diary", {}))["code"] == "CONFIRMATION_REQUIRED"
         assert (await reconnected.confirm(events[-1][1]["confirmation_id"], True))[1]["is_locked"]
         assert len(requests) == 3
+        assert mongo.voice_workflow_requests.count_documents({"result.api_response": {"$exists": True}}) == 0
+        assert mongo.voice_workflow_requests.count_documents({"result.ok": True}) == 3
 
     asyncio.run(run())
 
@@ -570,7 +579,10 @@ def test_dashboard_websocket_confirms_diary_payload(browser, flow, monkeypatch, 
             assert json.loads(click.stdout) == confirmation
             confirmation = json.loads(click.stdout)
         socket.send_json(confirmation)
+        full = receive_until(socket, "workflow.result")["result"]
+        assert full["api_response"]["case_diary"] == {"entries": [{"markdown": "Full diary"}]}
         result = receive_until(socket, "diary_generated")
+        assert "api_response" not in result
         assert result["ok"] and result["case_id"] == case
         assert len(requests) == 1
         sections = edits.get("legal_sections", review["preview"]["legal_sections"])
@@ -637,5 +649,71 @@ def test_workflow_case_selection_requires_disambiguation(flow, mongo, monkeypatc
         assert selected["case_id"] == second
         assert selected["case_pdf_url"] is None and selected["diary_pdf_url"] is None
         assert orchestration.session.case_id == second
+
+    asyncio.run(run())
+
+def test_response_forwarding_read_bridge(flow):
+    _, _, case, other, _, _, state, _, _, build = flow
+    orchestration, executor = build()
+    state["diary"] = True
+
+    async def run():
+        bridge = object.__new__(routes.Bridge)
+        bridge.orchestrator = orchestration
+        bridge.session = orchestration.session
+        bridge.executor = executor
+        bridge.outbound = routes.Channel(16)
+        calls, results = asyncio.Queue(), asyncio.Queue()
+        task = asyncio.create_task(bridge.run_tools(calls, set(), results))
+        try:
+            for identity in (case, other):
+                await calls.put([types.FunctionCall(id=identity, name="get_latest_diary", args={"case_id": identity})])
+                response, = await asyncio.wait_for(results.get(), 3)
+                assert "api_response" not in response.response
+                event = bridge.outbound.items[-1]
+                assert event["type"] == "tool_completed"
+                if identity == case:
+                    assert event["result"]["api_response"]["diaries"][0]["diary_id"] == response.response["diary"]["diary_id"]
+                else:
+                    assert not event["ok"] and "api_response" not in str(event)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_forwarding_limits_and_credentials():
+    from backend.voice.forwarding import frontend_result
+
+    result = {"ok": True}
+    response = {"nested": [{"access_token": "secret", "traceback": "secret", "markdown": "verified"}]}
+    assert frontend_result(result, response)["api_response"] == {"nested": [{"markdown": "verified"}]}
+    assert frontend_result(result, {"text": "x" * 2000000})["api_response_omitted"] == "too_large"
+    assert "api_response" not in frontend_result({"ok": False}, response)
+
+
+@pytest.mark.parametrize("outcome", [{"success": False}, {"partial": True}, {"entry_id": None}, {"status": "failed"}])
+def test_forwarding_unverified_response_is_not_replayed(flow, monkeypatch, outcome):
+    _, cid, case, _, _, _, state, _, events, build = flow
+    state["diary"] = True
+    calls = []
+
+    async def post(*args, **kwargs):
+        calls.append(args[0])
+        return {"success": True, "conversation_id": cid, "case_id": case, "diary_id": str(ObjectId()),
+                "entry_id": str(ObjectId()), "markdown": "must not escape", **outcome}
+
+    monkeypatch.setattr(workflow.api_client, "request", post)
+
+    async def run():
+        for i in range(2):
+            orchestration, executor = build()
+            result = await executor.execute(str(i), "add_case_progress", {"case_id": case, "progress": "Note"})
+            assert result["code"] == "CONFIRMATION_REQUIRED"
+            _, result = await orchestration.confirm(events[-1][1]["confirmation_id"], True)
+            assert not result["ok"] and result["code"] == "WRITE_OUTCOME_UNKNOWN"
+            assert "api_response" not in result
+        assert calls == ["POST"]
 
     asyncio.run(run())

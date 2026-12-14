@@ -230,6 +230,15 @@ When `FIR_APPLICATION_REQUIRED` is reported, let the officer paste the verbatim 
 
 Wait for `fir.application.result` with `ok: true`, then ask the officer to request diary generation again. A fresh preview still requires approval. The original narrative comes from the extracted application or explicitly verified user input. Full FIR text, summaries, and generated prose serve different purposes and cannot substitute for the application.
 
+### Authorized API responses
+
+[Seven complete WebSocket examples](voice-response-examples.json) use test data. Each array element represents one JSON frame.
+
+- Confirmed generation, progress and locking return the service JSON in `workflow.result.result.api_response`. The following operation event carries the normalized result only. When generation finds an existing diary before confirmation, the single `diary_generated` event carries `api_response` directly.
+- Reads use `tool_completed.result.api_response`. A progress scan across several diaries returns an array of responses in request order. Single responses are objects. Local database results, internal verification lookups and failed operations have no API payload.
+- `api_response_source` is `downstream` for an original response or `verified_existing_diary` for a current diary record. On a duplicate, use the normalized identifiers for the original action. The current record may reflect subsequent changes.
+- Use the normalized PDF fields and revision for display. Treat the API payload as sensitive data, keep it out of logs and model inputs, and render text safely. Credential and diagnostic fields are filtered. If the payload exceeds 2,000,000 UTF-8 bytes or cannot be safely serialized, `api_response_omitted` reports `too_large` or `invalid_response`. The HTTP client also enforces its own 2,000,000-byte limit before validation. An unverified write returns `WRITE_OUTCOME_UNKNOWN`.
+
 ### Results and follow-up actions
 
 - Use `workflow.result.result` and the operation event `diary_generated`, `progress_added`, or `diary_locked` for the outcome. An action can produce both events. Render one completion per action and display the returned `case_id` and `diary_id`.

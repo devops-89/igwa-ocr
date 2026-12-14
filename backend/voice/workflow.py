@@ -19,6 +19,7 @@ from backend.db import db_errors, get_db
 from backend.resource_access import _case_filter, authorize_references
 from backend.service import APIError
 from backend.voice import api_client, evidence, transcript_service, workflow_store
+from backend.voice.forwarding import forward_read, frontend_result, normalized_result
 from backend.voice.diary_result import diary_context, diary_records, exact_diary, normalize_diary, url_hash
 from backend.voice.logger import log
 from backend.voice.function_tools import Arguments, Identifier, Pagination, failure
@@ -404,8 +405,10 @@ class VoiceWorkflow:
             return None
         return response if response.get("case_id", case_id) == case_id and response.get("success") is not False else {}
 
-    async def selection_snapshot(self, user, case_id):
+    async def selection_snapshot(self, user, case_id, *, forward=False):
         listing = await self.pdf_listing(case_id)
+        if forward and listing and isinstance(listing.get("diaries"), list):
+            forward_read(listing)
         diary_id = self.context.get("diary_id") if self.context.get("case_id") == case_id else None
         row = exact_diary(listing or {}, case_id, diary_id)
         if not diary_id:
@@ -463,9 +466,14 @@ class VoiceWorkflow:
                 if not isinstance(data, dict):
                     return failure("TOOL_RESPONSE_INVALID")
                 items = rows(data, "messages")
+                if data.get("conversation_id", cid) != cid or response.get("conversation_id", cid) != cid:
+                    return failure("RESOURCE_NOT_FOUND")
+                items = [row for row in items if row.get("status") == "completed"
+                         and row.get("conversation_id", cid) == cid]
+                forward_read({**response, "data": {**data, "messages": items}})
                 return {"ok": True, "messages": [
                     select_fields(row, "role", "content", "sequence_number", "source", "type")
-                    for row in items if row.get("status") == "completed"
+                    for row in items
                 ]}
             if name in ("get_ocr_document", "get_fir_metadata"):
                 if name == "get_ocr_document" and self.session.attached_ocr_ids and self.access.uses_attached_ocr(args):
@@ -493,6 +501,7 @@ class VoiceWorkflow:
                         if not args.get("excerpt_query") and args.get("text_offset") is None:
                             return failure("OCR_METADATA_UNAVAILABLE")
                         document = {**document, "metadata": None}
+                    forward_read(document)
                     result = await self.access.ocr_fields(current, args, result=document)
                     return {**result, "classification": document_classification(document),
                             "metadata_status": document.get("metadata_status")}
@@ -505,7 +514,7 @@ class VoiceWorkflow:
             if error:
                 return error
             if name == "select_case":
-                return {"ok": True, **await self.selection_snapshot(user, case_id)}
+                return {"ok": True, **await self.selection_snapshot(user, case_id, forward=True)}
             if name == "get_latest_diary":
                 listing = await self.access.diary_read(f"/case/{case_id}/diaries")
                 diary = await self.latest(case_id, listing)
@@ -513,6 +522,7 @@ class VoiceWorkflow:
                     data = self.diary_result({}, case_id, None, listing=listing)
                     await self.save_diary(user, data)
                     return {**failure("DIARY_NOT_FOUND"), **data}
+                forward_read(listing)
                 data = self.diary_result(diary, case_id, diary["diary_id"], listing=listing)
                 await self.save_diary(user, data)
                 return {"ok": True, "case_id": case_id, "diary": data,
@@ -606,7 +616,7 @@ class VoiceWorkflow:
                 if ObjectId.is_valid(diary_id):
                     result = {"ok": True, "diary_reused": True,
                               **self.diary_result(diary, case_id, diary_id, listing=listing)}
-                    return None, result
+                    return None, frontend_result(result, diary, "verified_existing_diary")
             self.emit("case_selection_required", cases=[{"id": case_id} for case_id in cases[:10]])
             return None, failure("FIR_MULTIPLE_CASES")
         if self.session.case_id and self.session.case_id not in cases:
@@ -643,6 +653,7 @@ class VoiceWorkflow:
                 if error["ok"]:
                     await self.save_diary(user, error)
                     self.emit("diary_generated", **error)
+                    return normalized_result(error)
                 return error
             path = f"{ROOT}/process-fir-payload"
             case_id = None
@@ -747,13 +758,15 @@ class VoiceWorkflow:
             diary_id = prior["diary_id"]
             listing = await self.pdf_listing(case_id, diary_id)
             record = exact_diary(listing or {}, case_id, diary_id)
+            if not record or (name == "lock_diary" and record.get("is_locked") is not True):
+                return failure("WRITE_OUTCOME_UNKNOWN")
             snapshot = self.diary_result(record or {}, case_id, diary_id, listing=listing)
             result = {**prior, **snapshot, "duplicate": True}
             # The stored write aliases describe a past case PDF publication.
             result.update(pdf_download_url=snapshot["case_pdf_url"], download_url=snapshot["case_pdf_url"])
             self.session.case_id = case_id
             await self.save_diary(user, result)
-            return result
+            return frontend_result(result, record, "verified_existing_diary")
 
         trace = api_client.tool_context.set((self.session.session_id, self.request_id, name, action["id"]))
         try:
@@ -764,11 +777,17 @@ class VoiceWorkflow:
             return failure("WRITE_OUTCOME_UNKNOWN")
         finally:
             api_client.tool_context.reset(trace)
+        if not isinstance(upstream, dict) or upstream.get("partial") or upstream.get("ok") is False or (
+            str(upstream.get("status")).casefold() in {"failed", "partial", "error", "unknown", "pending"}
+        ):
+            return failure("WRITE_OUTCOME_UNKNOWN")
         case_id = upstream.get("case_id") or action["case_id"]
         diary_id = upstream.get("diary_id")
-        if (upstream.get("success") is not True or upstream.get("conversation_id") != self.access.conversation_id or not ObjectId.is_valid(case_id)
+        if (upstream.get("success") is not True or upstream.get("conversation_id") != self.access.conversation_id
+                or not ObjectId.is_valid(case_id)
                 or not ObjectId.is_valid(diary_id) or (action["case_id"] and case_id != action["case_id"])
-                or (name == "generate_case_diary" and not (upstream.get("db_saved") or upstream.get("diary_reused")))
+                or (name == "generate_case_diary" and upstream.get("db_saved") is not True
+                    and upstream.get("diary_reused") is not True)
                 or (name == "add_case_progress" and not ObjectId.is_valid(upstream.get("entry_id")))
                 or (name == "lock_diary" and (upstream.get("is_locked") is not True
                                                 or path != f"{ROOT}/diary/{diary_id}/lock"))):
@@ -778,7 +797,7 @@ class VoiceWorkflow:
         record = exact_diary(listing or {}, case_id, diary_id)
         if name == "lock_diary" and record is not None and record.get("is_locked") is False:
             log("diary_pdf_lookup_inconsistent", self.session.session_id, request_id=self.request_id, diary_id=diary_id)
-            record = None
+            return failure("WRITE_OUTCOME_UNKNOWN")
         result = {"ok": True, **self.diary_result(upstream, case_id, diary_id, write=True, record=record, listing=listing)}
         if name == "generate_case_diary":
             result["diary_reused"] = upstream.get("diary_reused") is True
@@ -789,4 +808,4 @@ class VoiceWorkflow:
         await run_in_threadpool(workflow_store.complete, user, self.access.conversation_id, key, attempt, result)
         self.session.case_id = case_id
         await self.save_diary(user, result)
-        return result
+        return frontend_result(result, upstream)

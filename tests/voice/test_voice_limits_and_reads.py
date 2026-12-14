@@ -152,7 +152,11 @@ def test_authorized_case_fields_and_progress(voice, mongo, monkeypatch):
     executor = ToolExecutor(session, False, real=real_tools.RealReads(Settings(), token, owner, cid, session=session))
 
     async def checks():
-        assert (await executor.execute("1", "get_cases", {}))["pagination"]["total"] == 2
+        from backend.voice.forwarding import collect_reads
+
+        with collect_reads() as responses:
+            assert (await executor.execute("1", "get_cases", {}))["pagination"]["total"] == 2
+        assert responses == [{"data": listing, "meta": {"total": 2}}]
         assert (await executor.execute("2", "get_case_details", {"fields": ["fir_number"]}))["code"] == "CASE_AMBIGUOUS"
         fields = ["fir_number", "complainant_names", "complainant_count", "legal_sections",
                   "case_number", "incident_location"]
@@ -172,7 +176,10 @@ def test_authorized_case_fields_and_progress(voice, mongo, monkeypatch):
         })
         assert ocr["metadata"]["complainant_name"] == "Test complainant"
         assert "registration mark" in ocr["metadata"]["excerpt"] and len(ocr["metadata"]["excerpt"]) <= 800
-        progress = await executor.execute("5", "get_diary_progress", {})
+        with collect_reads() as responses:
+            progress = await executor.execute("5", "get_diary_progress", {})
+        assert [item["diary_id"] for item in responses] == [last_diary, first_diary]
+        assert [item["entry_id"] for item in responses[1]["progress"]] == ["new", "old"]
         assert progress["progress"][0]["description"] == "Verified progress text"
         assert progress["progress"][0]["created_at_ist"] == "2026-12-07T00:30:00+05:30"
         assert progress["has_more"]
