@@ -975,7 +975,7 @@ function receive(s, event) {
         if (event.verified) {
           refreshEvidence(s);
           if (event.diary?.pdf_revision != null && (!s.caseId || event.case_id === s.caseId)) {
-            applyPdfSnapshot(s, event);
+            applyPdfSnapshot(s, { ...event, case_pdf_url: event.pdf_download_url });
           }
         }
       }

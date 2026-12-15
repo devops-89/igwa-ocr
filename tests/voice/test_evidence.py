@@ -64,11 +64,14 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
             cues.append(value)
 
     cumulative = "https://Example.test/Complete%2fEvidence.pdf"
+    download_only = variant == "image"
+
     async def read(base, path, token, params=None):
         assert token == client.alice["Authorization"].split()[-1]
         if path == f"/python/api/case/{case}/diaries":
-            return {"case_id": case,
-                    "case_pdf_url": cumulative if posts and variant != "case_pdf_failed" else None,
+            url = cumulative if posts and variant != "case_pdf_failed" else None
+            return {"case_id": case, "pdf_download_url": url,
+                    **({} if download_only else {"case_pdf_url": url}),
                     "case_pdf_status": "failed" if posts and variant == "case_pdf_failed" else "current",
                     "diaries": [{"case_id": case, "diary_id": diary_id, "is_locked": False,
                                                    "pdf_url": "https://example.test/diary.pdf", "pdf_status": "current"}]}
@@ -174,9 +177,13 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
             if outcome["verified"]:
                 assert outcome["count"] == len(parts) and outcome["evidence_ids"] == ids
                 assert outcome["categories"] == sorted({part[3] for part in parts})
-                assert outcome["case_pdf_url"] == (None if variant == "case_pdf_failed" else cumulative)
+                assert outcome["pdf_download_url"] == (None if variant == "case_pdf_failed" else cumulative)
                 assert outcome["diary"]["diary_id"] == diary_id
-                assert outcome["diary_pdf_url"] == "https://example.test/diary.pdf"
+                assert "pdf_revision" in outcome["diary"]
+                assert "pdf_url_hash" in outcome["diary"]
+                aliases = {"case_pdf_url", "diary_pdf_url", "pdf_url", "download_url", "latest_diary_url"}
+                assert aliases.isdisjoint(outcome)
+                assert (aliases | {"pdf_download_url"}).isdisjoint(outcome["diary"])
                 socket.send_json({"type": "evidence.upload.completed", "request_id": req, "evidence_ids": ids})
                 assert receive_until(socket, "evidence.upload.status")["verified"]
             context = mongo.conversations.find_one({"_id": ObjectId(cid)})["voice_workflow"]
@@ -188,6 +195,8 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
         while socket.receive()["type"] != "websocket.close":
             pass
 
+    # Reconnect context independently fetches the full Diary listing.
+    download_only = False
     context = client.get(f"{BASE}/context/{cid}", headers=client.alice).json()
     assert context["evidence_upload"]["request_id"] == req
     assert context["evidence_upload"]["status"] == outcome["status"]
@@ -196,8 +205,8 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
     assert any("evidence.upload.status" in cue for cue in cues)
     assert all(cumulative not in cue for cue in cues)
     if outcome["verified"]:
-        assert context["case_pdf_url"] == outcome["case_pdf_url"]
-        assert context["diary_pdf_url"] == outcome["diary_pdf_url"]
+        assert context["case_pdf_url"] == outcome["pdf_download_url"]
+        assert context["diary_pdf_url"] == "https://example.test/diary.pdf"
     with client.websocket_connect(LIVE, headers={"Origin": ORIGIN}) as socket:
         initialize(socket, client.alice["Authorization"], writes=True, conversation_id=cid)
         assert receive_until(socket, "session.started")["conversation_id"] == cid

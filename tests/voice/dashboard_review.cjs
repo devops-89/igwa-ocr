@@ -174,6 +174,15 @@ renderDiary(diarySession, { case_id: caseId, diary_id: diaryId, diary_pdf_url: e
 assert.equal(pdf.getAttribute('href'), cumulative);
 assert.equal(individual.getAttribute('href'), exact);
 assert.equal(diarySession.diaryId, diaryId);
+const evidenceStatus = { type: 'evidence.upload.status', request_id: evidenceSession.evidence.request_id,
+  case_id: evidenceCase, verified: true, status: 'completed', pdf_download_url: cumulative,
+  diary: { case_id: evidenceCase, diary_id: diaryId, pdf_revision: 1 } };
+receive(evidenceSession, evidenceStatus);
+assert.equal(pdf.getAttribute('href'), cumulative);
+assert.equal(individual.hidden, true);
+receive(evidenceSession, { ...evidenceStatus, pdf_download_url: null,
+  diary: { ...evidenceStatus.diary, pdf_revision: 2 } });
+assert.equal(pdf.hidden, true);
 renderDiary(diarySession, { case_id: caseId, diary_id: nextId, download_url: cumulative, pdf_status: 'current' });
 assert.equal(diarySession.diaryId, nextId);
 assert.equal(pdf.hidden, true);

@@ -20,7 +20,7 @@ from backend.resource_access import _case_filter, authorize_references
 from backend.service import APIError
 from backend.voice import api_client, evidence, fir_catalog, transcript_service, workflow_store
 from backend.voice.forwarding import forward_read, frontend_result, normalized_result
-from backend.voice.diary_result import diary_context, diary_records, exact_diary, normalize_diary, url_hash
+from backend.voice.diary_result import PDF_URL_FIELDS, diary_context, diary_records, exact_diary, normalize_diary, url_hash
 from backend.voice.logger import log
 from backend.voice.function_tools import Arguments, Identifier, Pagination, failure
 from backend.voice.ocr_result import (
@@ -736,6 +736,9 @@ class VoiceWorkflow:
         if result["verified"]:
             case_id, diary_id = state["case_id"], fields["diary_id"]
             listing = await self.pdf_listing(case_id, diary_id)
+            # Only the listing-level download URL represents the complete case.
+            if listing and "pdf_download_url" in listing:
+                listing = {**listing, "case_pdf_url": listing["pdf_download_url"]}
             row = exact_diary(listing or {}, case_id, diary_id)
             diary = self.diary_result(row or {}, case_id, diary_id, listing=listing)
             if not diary["case_pdf_url"] and fields.get("pdf_status") == "failed":
@@ -743,8 +746,8 @@ class VoiceWorkflow:
             if self.session.case_id in (None, case_id):
                 self.session.case_id = case_id
                 await self.save_diary(user, diary)
-            result["diary"] = diary
-            result.update({key: diary[key] for key in ("diary_pdf_url", "case_pdf_url", "case_pdf_status")})
+            result["diary"] = {key: value for key, value in diary.items() if key not in PDF_URL_FIELDS}
+            result.update(pdf_download_url=diary["case_pdf_url"], case_pdf_status=diary["case_pdf_status"])
         return result
 
     async def fir_request(self, user, args):
