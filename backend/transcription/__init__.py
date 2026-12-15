@@ -1,0 +1,1 @@
+"""Stateless microphone dictation."""

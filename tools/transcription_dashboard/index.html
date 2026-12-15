@@ -1,0 +1,33 @@
+﻿<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dictation lab</title>
+<link rel="stylesheet" href="/style.css">
+<header><strong><span class="logo">▥</span> Dictation lab</strong><span id="status" role="status">Disconnected</span></header>
+<main>
+<p class="label">LOCAL TESTING &nbsp; / &nbsp; SPEECH TO TEXT</p>
+<h1>Live transcription</h1>
+<section class="settings">
+<label>JWT access token<input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste access token"></label>
+<label>Language<select id="language"><option value="auto">Auto</option><option value="hi">Hindi</option><option value="en">English</option></select></label>
+<button id="connect">Connect</button><button id="disconnect" disabled>Disconnect</button>
+</section>
+<p id="error" role="alert"></p>
+<div class="grid">
+<section>
+<div class="row"><button id="start" disabled>● Start recording</button><button id="stop" disabled>■ Stop</button><span class="meta">16 kHz · Mono · PCM16</span></div>
+<h2>Live preview</h2><div id="interim" class="text" data-empty="Interim words appear here"></div>
+<hr>
+<div class="row"><h2>Committed text</h2><button id="copy" disabled>Copy</button><button id="clear" disabled>Clear</button></div>
+<div id="final" class="text" data-empty="Final segments appear here" aria-live="polite"></div>
+</section>
+<section>
+<div class="metrics"><div>Setup<strong id="setup">—</strong></div><div>First transcript<strong id="first">—</strong></div></div>
+<hr><h2>Session events</h2><ol id="events" role="log"></ol>
+</section>
+</div>
+<footer>Connect before recording. Stop and wait for completion before disconnecting. Copy saves committed text to your clipboard.</footer>
+</main>
+<script src="/app.js"></script>
+</html>
