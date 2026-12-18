@@ -279,6 +279,8 @@ def create_app() -> FastAPI:
 
     router.include_router(chat_router)
     router.include_router(session_router)
+    from backend.admin_history import router as admin_history_router
+    router.include_router(admin_history_router, dependencies=[Depends(require_api_key)])
     router.include_router(conversation_router, dependencies=[Depends(require_api_key)])
     from backend.voice.routes import router as voice_router
     from backend.transcription.routes import router as transcription_router

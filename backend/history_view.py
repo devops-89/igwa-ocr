@@ -167,10 +167,7 @@ class HistoryView:
             return url
         if not diary.get("createdAt"):
             return None
-        edited = self.repo.database.case_diary_entries.find_one(
-            {"caseDiaryId": str(diary["_id"]), "deletedAt": None,
-             "$or": [{"updatedAt": None}, {"updatedAt": {"$gt": diary["createdAt"]}}]}, {"_id": 1},
-        )
+        edited = self._edited(diary)
         return None if edited else url
 
     def message_data(self, case_id, message):
@@ -212,7 +209,7 @@ class HistoryView:
             "created_at": _iso(public["created_at"]), "updated_at": _iso(public["updated_at"]),
         }
 
-    def detail(self, doc, *, original_pdfs=False):
+    def detail(self, doc, *, original_pdfs=False, messages=None):
         case = self.case(doc.get("case_id"))
         if doc.get("case_id") and case is None:
             raise APIError(404, "conversation_not_found", "Conversation not found.")
@@ -222,7 +219,9 @@ class HistoryView:
         turns = []
         uploads = []
         pending = {}
-        for message in self.repo.messages.find(scope).sort("sequence_number", 1):
+        if messages is None:
+            messages = self.repo.messages.find(scope).sort("sequence_number", 1)
+        for message in messages:
             source = message.get("source") or "chatbot"
             sequence = message["sequence_number"]
             request_id = message.get("request_id")
@@ -269,10 +268,7 @@ class HistoryView:
         ids = [item["evidence_id"] for item in summaries if item.get("evidence_id")]
         if not ids:
             return []
-        records = self.repo.database.evidences.find(
-            {"caseId": case_id, "diaryId": diary_id, "deletedAt": None, "evidenceId": {"$in": ids}},
-            {field: 1 for field in (*fields, "localPath", "blobUrl", "url", "fileUrl")},
-        )
+        records = self._evidence_records(case_id, diary_id, ids, fields)
         items = {}
         for record in records:
             oid = str(record["_id"])
@@ -308,12 +304,7 @@ class HistoryView:
             document_id, job_id = refs.get("ocr_document_id"), refs.get("job_id")
             if not isinstance(document_id, str) or not isinstance(job_id, str):
                 return None
-            ocr = self.repo.database.ocr_documents.find_one(
-                {"document_id": document_id, "job_id": job_id, "user_id": self.owner,
-                 "conversation_id": cid, "status": "completed", "deleted_at": None},
-                {"_id": 0, "document_id": 1, "job_id": 1, "status": 1, "filename": 1,
-                 "isFir": 1, "ocr_data": 1, "metadata": 1, "metadata_status": 1, "message": 1},
-            )
+            ocr = self._ocr(cid, document_id, job_id)
             if ocr is None:
                 return None
             response.update(ocr)
@@ -359,3 +350,23 @@ class HistoryView:
             return None
         return {"id": str(message["_id"]), "action": action, "request": request, "response": response,
                 "created_at": _iso(message["created_at"])}
+
+    def _edited(self, diary):
+        return self.repo.database.case_diary_entries.find_one(
+            {"caseDiaryId": str(diary["_id"]), "deletedAt": None,
+             "$or": [{"updatedAt": None}, {"updatedAt": {"$gt": diary["createdAt"]}}]}, {"_id": 1},
+        )
+
+    def _evidence_records(self, case_id, diary_id, ids, fields):
+        return self.repo.database.evidences.find(
+            {"caseId": case_id, "diaryId": diary_id, "deletedAt": None, "evidenceId": {"$in": ids}},
+            {field: 1 for field in (*fields, "localPath", "blobUrl", "url", "fileUrl")},
+        )
+
+    def _ocr(self, cid, document_id, job_id):
+        return self.repo.database.ocr_documents.find_one(
+            {"document_id": document_id, "job_id": job_id, "user_id": self.owner,
+             "conversation_id": cid, "status": "completed", "deleted_at": None},
+            {"_id": 0, "document_id": 1, "job_id": 1, "status": 1, "filename": 1,
+             "isFir": 1, "ocr_data": 1, "metadata": 1, "metadata_status": 1, "message": 1},
+        )

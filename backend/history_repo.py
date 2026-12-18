@@ -170,13 +170,14 @@ class HistoryRepo:
         return self.conversations.find_one({"_id": conversation_id, "user_id": user_id, "is_deleted": False})
 
     def list_conversations(
-        self, user_id: str, *, limit: int, cursor: str | None, query: str | None, case_ids: list[str],
+        self, user_id: str, *, limit: int, cursor: str | None, query: str | None, case_ids: list[str] | None,
         visible: Callable[[dict[str, Any]], bool]
     ) -> tuple[list[dict[str, Any]], str | None, bool]:
         filt: dict[str, Any] = {
             "user_id": user_id, "is_deleted": False,
-            "$and": [{"$or": [{"case_id": None, "document_id": None}, {"case_id": {"$in": case_ids}}]}],
         }
+        if case_ids is not None:
+            filt["$and"] = [{"$or": [{"case_id": None, "document_id": None}, {"case_id": {"$in": case_ids}}]}]
         if query:
             filt["title"] = {"$regex": re.escape(query), "$options": "i"}  # escaped: literal text only
         if cursor:
@@ -191,6 +192,9 @@ class HistoryRepo:
                 filt["$or"].extend([{"last_message_at": {"$lt": at}}, {"last_message_at": None}])
 
         with self.conversations.find(filt, {"case_context": 0}).sort([("last_message_at", -1), ("_id", -1)]) as cursor:
+            if case_ids is None:
+                # Admin reads authorize the bounded page in bulk before serialization.
+                cursor.limit(limit + 1)
             docs = list(islice(filter(visible, cursor), limit + 1))
         has_more = len(docs) > limit
         docs = docs[:limit]
@@ -266,7 +270,7 @@ class HistoryRepo:
             "conversation_id": conversation_id, "user_id": user_id, "status": "completed",
         })
 
-    def fir_ocr_metadata(self, user_id: str, conversation_cases: dict[ObjectId, str]) -> dict[ObjectId, dict]:
+    def fir_ocr_metadata(self, user_id: str, conversation_cases: dict[ObjectId, str], *, max_refs: int | None = None) -> dict[ObjectId, dict]:
         if not conversation_cases:
             return {}
         messages = self.messages.find(
@@ -274,6 +278,8 @@ class HistoryRepo:
              "source": "ocr", "role": "assistant", "type": "ocr_result", "status": "completed"},
             {"conversation_id": 1, "references": 1},
         ).sort("sequence_number", 1)
+        if max_refs:
+            messages = messages.limit(max_refs)
         references = []
         for message in messages:
             refs = message.get("references") or {}
@@ -414,10 +420,13 @@ class HistoryRepo:
         )
 
     def list_messages(
-        self, user_id: str, conversation_id: ObjectId, *, limit: int, cursor: str | None
+        self, user_id: str, conversation_id: ObjectId, *, limit: int, cursor: str | None,
+        completed_answers: bool = False,
     ) -> tuple[list[dict[str, Any]], str | None, bool]:
         """The newest ``limit`` messages older than ``cursor``, returned oldest-first."""
         filt: dict[str, Any] = {"conversation_id": conversation_id, "user_id": user_id}
+        if completed_answers:
+            filt.update(role="assistant", status="completed")
         if cursor:
             payload = _decode_cursor(cursor)
             before = payload.get("s")

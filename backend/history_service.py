@@ -105,32 +105,39 @@ def list_conversations(
             user.user_id, limit=size, cursor=cursor, query=(query or "").strip() or None,
             case_ids=allowed_case_ids(user.user_id), visible=lambda doc: _references_visible(user, doc),
         )
-        counts = repo.message_counts(user.user_id, [doc["_id"] for doc in docs]) if docs else {}
-        metadata = repo.fir_ocr_metadata(user.user_id, {doc["_id"]: doc["case_id"] for doc in docs if doc.get("case_id")})
-
-        def ocr_fields(doc):
-            fields = metadata.get(doc["_id"], {})
-            return {"case_title": fields.get("title"), "complainant_name": fields.get("complainant_name")}
-
-        if base_url is None:
-            conversations = [
-                {**conversation_public(doc), "message_count": counts.get(doc["_id"], 0), **ocr_fields(doc)}
-                for doc in docs
-            ]
-        else:
-            view = HistoryView(repo, user.user_id, base_url)
-            conversations = []
-            for doc in docs:
-                case = view.case(doc.get("case_id"))
-                if doc.get("case_id") and case is None:
-                    continue
-                diary = view.diary(str(case["_id"])) if case else None
-                conversations.append({**view.summary(doc, counts.get(doc["_id"], 0), case, diary), **ocr_fields(doc)})
+        view = HistoryView(repo, user.user_id, base_url) if base_url is not None else None
+        conversations = serialize_conversations(repo, user.user_id, docs, view)
     return {
         "conversations": conversations,
         "next_cursor": next_cursor,
         "has_more": has_more,
     }
+
+
+def serialize_conversations(repo, owner, docs, view, *, max_refs=None):
+    counts = repo.message_counts(owner, [doc["_id"] for doc in docs]) if docs else {}
+    metadata = repo.fir_ocr_metadata(
+        owner, {doc["_id"]: doc["case_id"] for doc in docs if doc.get("case_id")}, max_refs=max_refs,
+    )
+
+    def ocr_fields(doc):
+        fields = metadata.get(doc["_id"], {})
+        return {"case_title": fields.get("title"), "complainant_name": fields.get("complainant_name")}
+
+    if view is None:
+        conversations = [
+            {**conversation_public(doc), "message_count": counts.get(doc["_id"], 0), **ocr_fields(doc)}
+            for doc in docs
+        ]
+    else:
+        conversations = []
+        for doc in docs:
+            case = view.case(doc.get("case_id"))
+            if doc.get("case_id") and case is None:
+                continue
+            diary = view.diary(str(case["_id"])) if case else None
+            conversations.append({**view.summary(doc, counts.get(doc["_id"], 0), case, diary), **ocr_fields(doc)})
+    return conversations
 
 
 def _references_visible(user: AuthenticatedUser, record: dict) -> bool:
@@ -178,16 +185,21 @@ def list_messages(
             user.user_id, conversation["_id"], limit=size, cursor=cursor
         )
         view = HistoryView(repo, user.user_id, "")
-        messages = [
-            {**message_public(doc), "data": view.message_data(conversation.get("case_id"), doc)}
-            for doc in docs
-        ]
-        references = [pdf_reference(message) for message in messages]
-        originals = pdf_fields(user.user_id, conversation["_id"], references)
-        for message, reference in zip(messages, references):
-            if reference:
-                message["data"].update(originals[reference])
+        messages = serialize_messages(view, conversation, docs)
     return {"messages": messages, "next_cursor": next_cursor, "has_more": has_more}
+
+
+def serialize_messages(view, conversation, docs):
+    messages = [
+        {**message_public(doc), "data": view.message_data(conversation.get("case_id"), doc)}
+        for doc in docs
+    ]
+    references = [pdf_reference(message) for message in messages]
+    originals = pdf_fields(view.owner, conversation["_id"], references)
+    for message, reference in zip(messages, references):
+        if reference:
+            message["data"].update(originals[reference])
+    return messages
 
 
 def rename_conversation(user: AuthenticatedUser, conversation_id: str, title: str) -> dict[str, Any]:
