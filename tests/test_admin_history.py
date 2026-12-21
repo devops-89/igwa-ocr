@@ -1,4 +1,5 @@
 import json
+from uuid import uuid4
 
 import pytest
 from bson import ObjectId
@@ -6,18 +7,23 @@ from bson import ObjectId
 from tests.test_chat_history import auth, chat, hc, mongo, users  # noqa: F401
 
 
-def path(uid):
-    return f"/python/chat/admin/users/{uid}/conversations"
+ALICE = str(uuid4())
+BOB = str(uuid4())
+
+
+def path(identity_id=ALICE):
+    return f"/python/chat/admin/user/{identity_id}/conversations"
 
 
 @pytest.fixture
 def admin(hc, mongo):
-    mongo.users.update_one({"_id": hc.users["bob"]}, {"$set": {"role": "SUPER_ADMIN"}})
+    mongo.users.update_one({"_id": hc.users["alice"]}, {"$set": {"identityId": ALICE}})
+    mongo.users.update_one({"_id": hc.users["bob"]}, {"$set": {"role": "SUPER_ADMIN", "identityId": BOB}})
     return hc.bob
 
 
 def test_authorization_and_audit(hc, admin, mongo, tmp_path):
-    url = path(hc.users["alice"])
+    url = path()
     assert hc.get(url).status_code == 401
     assert hc.get(url, headers={"Authorization": "Bearer invalid"}).status_code == 401
     assert hc.get(url, headers=auth(hc.users["alice"], role="SUPER_ADMIN")).status_code == 403
@@ -33,11 +39,11 @@ def test_authorization_and_audit(hc, admin, mongo, tmp_path):
 
 
 def test_ownership(hc, admin, mongo):
-    url = path(hc.users["alice"])
+    url = path()
     cid = chat(hc, hc.alice).json()["conversation_id"]
     suffix = f"/{cid}/messages"
-    assert hc.get(path(ObjectId()), headers=admin).status_code == 404
-    assert hc.get(path(hc.users["bob"]) + suffix, headers=admin).status_code == 404
+    assert hc.get(path(uuid4()), headers=admin).status_code == 404
+    assert hc.get(path(BOB) + suffix, headers=admin).status_code == 404
     assert hc.get("/python/chat/conversations" + suffix, headers=admin).status_code == 404
     assert hc.delete(url + "/" + cid, headers=admin).status_code in (404, 405)
     mongo.conversations.update_one({"_id": ObjectId(cid)}, {"$set": {"is_deleted": True}})
@@ -47,7 +53,7 @@ def test_ownership(hc, admin, mongo):
 
 @pytest.mark.parametrize("fmt", ["flutter", "raw"])
 def test_pages_and_references(hc, admin, mongo, fmt):
-    url = path(hc.users["alice"])
+    url = path()
     cid = chat(hc, hc.alice).json()["conversation_id"]
     chat(hc, hc.alice, conversation_id=cid)
     chat(hc, hc.alice)
@@ -84,8 +90,8 @@ def test_pages_and_references(hc, admin, mongo, fmt):
 
 def test_rate(hc, admin, monkeypatch):
     monkeypatch.setattr("backend.admin_history.READS_PER_MINUTE", 1)
-    assert hc.get(path(hc.users["alice"]), headers=admin).status_code == 200
-    assert hc.get(path(hc.users["bob"]), headers=admin).status_code == 429
+    assert hc.get(path(), headers=admin).status_code == 200
+    assert hc.get(path(BOB), headers=admin).status_code == 429
 
 
 
@@ -117,7 +123,7 @@ def test_mixed_history(hc, admin, mongo):
              "data": {"evidence": [{"evidence_id": "E1"}]} if i == 3 else {}},
         ])
     suffix = f"/{cid}/messages"
-    actual = hc.get(path(uid) + suffix, headers=admin).json()["data"]
+    actual = hc.get(path() + suffix, headers=admin).json()["data"]
     expected = hc.get("/python/chat/conversations" + suffix, headers=hc.alice).json()["data"]
     assert actual["turns"][:-1] == expected["turns"]
     assert [row["action"] for row in actual["turns"]] == [
@@ -125,4 +131,26 @@ def test_mixed_history(hc, admin, mongo):
     ]
     assert actual["turns"][1]["request"]["files"][0]["file_url"] == pdf
     assert actual["turns"][4]["response"]["evidence"][0]["originalFilename"] == "e.jpg"
-    assert hc.get(path(uid), headers=admin).json() == hc.get("/python/chat/conversations", headers=hc.alice).json()
+    assert hc.get(path(), headers=admin).json() == hc.get("/python/chat/conversations", headers=hc.alice).json()
+
+
+@pytest.mark.parametrize("change", [{"status": "INACTIVE"}, {"deletedAt": "deleted"}, None])
+def test_target_resolution(hc, admin, mongo, change):
+    cid = chat(hc, hc.alice).json()["conversation_id"]
+    if change is None:
+        mongo.users.insert_one({"identityId": ALICE, "status": "ACTIVE"})
+    else:
+        mongo.users.update_one({"_id": hc.users["alice"]}, {"$set": change})
+    for suffix in ("", f"/{cid}/messages"):
+        assert hc.get(path() + suffix, headers=admin).status_code == 404
+        assert hc.get(path(uuid4()) + suffix, headers=admin).status_code == 404
+        assert hc.get(path(hc.users["alice"]) + suffix, headers=admin).status_code == 422
+
+
+def test_admin_openapi(hc):
+    paths = hc.app.openapi()["paths"]
+    for suffix in ("", "/{conversation_id}/messages"):
+        params = paths[path("{identityId}") + suffix]["get"]["parameters"]
+        assert not any(p["name"] == "user_id" for p in params)
+        identity = next(p for p in params if p["name"] == "identityId")
+        assert identity["in"] == "path" and identity["schema"]["format"] == "uuid"

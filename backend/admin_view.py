@@ -5,10 +5,8 @@ from backend.history_view import HistoryView, _iso
 from backend.resource_access import _case_filter
 from backend.service import APIError
 
-
 def _ids(values):
     return [ObjectId(v) for v in set(values) if isinstance(v, str) and ObjectId.is_valid(v)]
-
 
 class AdminView(HistoryView):
     def __init__(self, repo, owner, base_url, docs, messages=()):
@@ -129,4 +127,3 @@ class AdminView(HistoryView):
                 "response": {**self.message_data(case_id, message), **request, "success": True,
                              "message": message.get("content", "")},
                 "created_at": _iso(message["created_at"])}
-

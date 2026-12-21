@@ -1,19 +1,19 @@
 """Read-only history inspection. The authenticated actor never becomes the owner."""
-from uuid import uuid4
+from uuid import UUID, uuid4
 from collections import defaultdict, deque
 from threading import Lock
 from time import monotonic
 from typing import Literal
 
 from bson import ObjectId
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
 from backend import history_service as svc
 from backend.admin_view import AdminView
-from backend.auth import AuthenticatedRoute, AuthenticatedUser, require_user
+from backend.auth import ACTIVE_STATUS, AuthenticatedRoute, AuthenticatedUser, require_user
 from backend.db import db_errors, get_db
 from backend.history_repo import HistoryRepo
 from backend.history_schema import ConversationListEnvelope, MessageListEnvelope
@@ -57,14 +57,16 @@ class AuditedRoute(AuthenticatedRoute):
                 await run_in_threadpool(
                     _audit, str(uuid4()), self.name, status=status,
                     actor_id=getattr(actor, "user_id", None),
-                    target_id=_safe_id(request.path_params.get("user_id")),
+                    target_id=getattr(request.state, "admin_history_target_id", "-"),
                     conversation_id=_safe_id(request.path_params.get("conversation_id")),
                 )
 
         return audited
 
 
-def target_owner(user_id: str, admin: AuthenticatedUser = Depends(require_super_admin)):
+def target_owner(request: Request,
+                 identity_id: UUID = Path(alias="identityId", description="Target user's IGWA identity UUID"),
+                 admin: AuthenticatedUser = Depends(require_super_admin)):
     with _lock:
         now = monotonic()
         window = _windows[admin.user_id]
@@ -75,14 +77,20 @@ def target_owner(user_id: str, admin: AuthenticatedUser = Depends(require_super_
                            headers={"Retry-After": str(int(window[0] + 60 - now) + 1)})
         window.append(now)
     with db_errors():
-        if not ObjectId.is_valid(user_id) or not get_db().users.find_one(
-            {"_id": ObjectId(user_id), "deletedAt": None}, {"_id": 1}
-        ):
-            raise APIError(404, "user_not_found", "User not found.")
-    return AuthenticatedUser(str(ObjectId(user_id)), source="admin_history")
+        # Check uniqueness before filtering out inactive or deleted accounts.
+        matches = list(get_db().users.find(
+            {"identityId": str(identity_id)}, {"_id": 1, "status": 1, "deletedAt": 1}
+        ).limit(2))
+    if len(matches) != 1:
+        raise APIError(404, "user_not_found", "User not found.")
+    target = matches[0]
+    request.state.admin_history_target_id = str(target["_id"])
+    if target.get("deletedAt") is not None or target.get("status") != ACTIVE_STATUS:
+        raise APIError(404, "user_not_found", "User not found.")
+    return AuthenticatedUser(request.state.admin_history_target_id, source="admin_history")
 
 
-router = APIRouter(prefix="/chat/admin/users/{user_id}/conversations", tags=["admin history"],
+router = APIRouter(prefix="/chat/admin/user/{identityId}/conversations", tags=["admin history"],
                    route_class=AuditedRoute)
 
 
