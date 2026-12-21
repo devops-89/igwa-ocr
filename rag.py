@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 import os
 import re
@@ -18,6 +19,11 @@ from google.genai import types
 from pypdf import PdfReader
 import requests
 from sentence_transformers import SentenceTransformer
+
+from backend.logging_config import configure_logging
+
+configure_logging()
+logger = logging.getLogger(__name__)
 
 load_dotenv()
 
@@ -210,7 +216,7 @@ _groq_token_rate_limiter = _GroqTokenRateLimiter()
 
 # Initialize Local Embedding Model
 EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
-print(f"Loading local embedding model: {EMBEDDING_MODEL_NAME}...")
+logger.info(f"Loading local embedding model: {EMBEDDING_MODEL_NAME}...")
 embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
 EMBEDDING_DIM = embedding_model.get_sentence_embedding_dimension()
 
@@ -292,7 +298,7 @@ def extract_chunks_from_pdf(pdf_path: Path) -> List[Dict[str, Any]]:
                     "page": page_idx + 1
                 })
     except Exception as e:
-        print(f"Error reading PDF {pdf_path.name}: {e}")
+        logger.error(f"Error reading PDF {pdf_path.name}: {e}")
     return chunks
 
 
@@ -318,7 +324,7 @@ def extract_chunks_from_json(json_path: Path) -> List[Dict[str, Any]]:
                     "page": 1
                 })
     except Exception as e:
-        print(f"Error reading JSON {json_path.name}: {e}")
+        logger.error(f"Error reading JSON {json_path.name}: {e}")
     return chunks
 
 
@@ -357,10 +363,10 @@ class LocalFAISSRag:
 
     def _save_state(self):
         """Persists the FAISS index, chunk metadata, and file manifest."""
-        print(f"Saving FAISS index to {self.index_file}...")
+        logger.info(f"Saving FAISS index to {self.index_file}...")
         faiss.write_index(self.index, str(self.index_file))
         
-        print(f"Saving {len(self.chunks)} chunk(s) metadata to {self.chunks_file}...")
+        logger.info(f"Saving {len(self.chunks)} chunk(s) metadata to {self.chunks_file}...")
         self.chunks_file.write_text(
             json.dumps(self.chunks, ensure_ascii=False, indent=2),
             encoding="utf-8"
@@ -374,7 +380,7 @@ class LocalFAISSRag:
     def load_or_build_index(self):
         """Loads existing index or builds/updates incrementally."""
         if self.index_file.exists() and self.chunks_file.exists():
-            print(f"Loading existing FAISS index from {self.persist_dir}...")
+            logger.info(f"Loading existing FAISS index from {self.persist_dir}...")
             self.index = faiss.read_index(str(self.index_file))
             self.chunks = json.loads(self.chunks_file.read_text(encoding="utf-8"))
             if self.manifest_file.exists():
@@ -407,13 +413,13 @@ class LocalFAISSRag:
         if not self.data_dir.exists():
             raise FileNotFoundError(f"Data directory '{self.data_dir}' not found.")
 
-        print(f"Scanning documents in {self.data_dir}...")
+        logger.info(f"Scanning documents in {self.data_dir}...")
         all_chunks: List[Dict[str, Any]] = []
         processed_files = []
 
         files = self._source_files()
         for f in files:
-            print(f"  • Reading {f.name}...")
+            logger.info(f"  • Reading {f.name}...")
             if f.suffix.lower() == ".pdf":
                 file_chunks = extract_chunks_from_pdf(f)
             elif f.suffix.lower() == ".json":
@@ -427,7 +433,7 @@ class LocalFAISSRag:
         if not all_chunks:
             raise ValueError(f"No text extracted from documents in {self.data_dir}")
 
-        print(f"Extracted {len(all_chunks)} chunks. Generating local embeddings...")
+        logger.info(f"Extracted {len(all_chunks)} chunks. Generating local embeddings...")
         texts = [c["text"] for c in all_chunks]
         embeddings = embedding_model.encode(texts, batch_size=64, show_progress_bar=True)
         embeddings = self._normalize(np.array(embeddings, dtype="float32"))
@@ -438,7 +444,7 @@ class LocalFAISSRag:
         self.chunks = all_chunks
         self.indexed_files = processed_files
         self._save_state()
-        print(f"Index built successfully with {self.index.ntotal} vectors.")
+        logger.info(f"Index built successfully with {self.index.ntotal} vectors.")
 
     def _incremental_update(self):
         """Detects new files in data_dir and appends them to the index."""
@@ -450,13 +456,13 @@ class LocalFAISSRag:
         new_file_names = sorted(set(current_files.keys()) - already_indexed)
 
         if not new_file_names:
-            print("No new documents detected – FAISS index is up to date.")
+            logger.info("No new documents detected – FAISS index is up to date.")
             return
 
-        print(f"Found {len(new_file_names)} new file(s) to index:")
+        logger.info(f"Found {len(new_file_names)} new file(s) to index:")
         new_chunks = []
         for name in new_file_names:
-            print(f"  • {name}")
+            logger.info(f"  • {name}")
             f_path = current_files[name]
             if f_path.suffix.lower() == ".pdf":
                 new_chunks.extend(extract_chunks_from_pdf(f_path))
@@ -464,10 +470,10 @@ class LocalFAISSRag:
                 new_chunks.extend(extract_chunks_from_json(f_path))
 
         if not new_chunks:
-            print("No valid content found in new files.")
+            logger.info("No valid content found in new files.")
             return
 
-        print(f"Generating embeddings for {len(new_chunks)} new chunks...")
+        logger.info(f"Generating embeddings for {len(new_chunks)} new chunks...")
         texts = [c["text"] for c in new_chunks]
         new_embeddings = embedding_model.encode(texts, batch_size=64, show_progress_bar=True)
         new_embeddings = self._normalize(np.array(new_embeddings, dtype="float32"))
@@ -476,7 +482,7 @@ class LocalFAISSRag:
         self.chunks.extend(new_chunks)
         self.indexed_files.extend(new_file_names)
         self._save_state()
-        print(f"Incremental update complete. Total vectors: {self.index.ntotal}")
+        logger.info(f"Incremental update complete. Total vectors: {self.index.ntotal}")
 
     def search(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
         """Searches local FAISS index for the top-k most relevant chunks."""
@@ -519,7 +525,7 @@ class LocalFAISSRag:
                     "roots_map": roots_map,
                 }
             except Exception as e:
-                print(f"[Warning] Could not load schedule classifications: {e}")
+                logger.warning(f"[Warning] Could not load schedule classifications: {e}")
                 return ""
 
         roots_map = self._schedule_cache["roots_map"]
@@ -742,7 +748,7 @@ class LocalFAISSRag:
                     or "API_KEY_INVALID" in err_str
                     or "PERMISSION_DENIED" in err_str
                 )
-                print(
+                logger.warning(
                     f"[Gemini] key[{key_idx}] model={candidate_model} "
                     f"code={err_code} {'(auth fail)' if _auth_fail else ''} ({type(exc).__name__})"
                 )
@@ -763,7 +769,7 @@ class LocalFAISSRag:
                 raise RuntimeError(
                     "All Gemini models were unavailable, and image attachments cannot be processed via Groq fallback."
                 ) from last_gemini_exc
-            print("[Fallback] Switching to Groq fallback...")
+            logger.warning("[Fallback] Switching to Groq fallback...")
             try:
                 answer = self._query_groq(
                     user_prompt,
@@ -771,7 +777,7 @@ class LocalFAISSRag:
                 )
                 return answer, retrieved_chunks, f"Groq ({GROQ_MODEL})"
             except Exception as groq_exc:
-                print(f"[Groq Error] Fallback failed ({type(groq_exc).__name__})")
+                logger.error(f"[Groq Error] Fallback failed ({type(groq_exc).__name__})")
                 raise RuntimeError(
                     f"Gemini failed ({last_gemini_exc}) and Groq fallback also failed ({groq_exc})"
                 ) from groq_exc
@@ -814,7 +820,7 @@ class LocalFAISSRag:
             for attempt in range(2):  # attempt 0 = first try, attempt 1 = retry
                 if attempt > 0:
                     wait = 3
-                    print(f"[Groq] Connection error on attempt {attempt}; retrying in {wait}s...")
+                    logger.warning(f"[Groq] Connection error on attempt {attempt}; retrying in {wait}s...")
                     time.sleep(wait)
                 try:
                     estimated_tokens = (
@@ -931,7 +937,7 @@ class LocalFAISSRag:
                 if "qwen" in model_name.lower():
                     retry_token_limit = min(retry_token_limit, 950)
 
-                print(
+                logger.warning(
                     f"[Groq Warning] Response truncated or empty "
                     f"(finish_reason={finish_reason}); retrying with {retry_token_limit} tokens."
                 )
@@ -941,7 +947,7 @@ class LocalFAISSRag:
                     if retry_answer:
                         return _clean_truncated_tail(retry_answer)
                 except Exception as retry_exc:
-                    print(f"[Groq Warning] Retry failed ({type(retry_exc).__name__})")
+                    logger.warning(f"[Groq Warning] Retry failed ({type(retry_exc).__name__})")
                     if answer:
                         return _clean_truncated_tail(answer)
                     raise retry_exc
@@ -960,7 +966,7 @@ class LocalFAISSRag:
                     f"(finish_reason={retry_finish or finish_reason}, completion_tokens={completion_tokens})."
                 )
             except Exception as model_exc:
-                print(f"[Groq Warning] Model {model_name} failed ({type(model_exc).__name__}). Trying next candidate...")
+                logger.warning(f"[Groq Warning] Model {model_name} failed ({type(model_exc).__name__}). Trying next candidate...")
                 last_error = model_exc
                 continue
 

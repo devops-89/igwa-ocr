@@ -66,8 +66,10 @@ CHATBOT_API_KEY="your_api_key"           # Optional; protects all API routes exc
 Start the **Backend API** (Terminal 1):
 ```powershell
 .\.venv\Scripts\Activate.ps1
-python -m uvicorn api:app --host 127.0.0.1 --port 8000
+python -m uvicorn api:app --host 127.0.0.1 --port 8000 --log-config backend/uvicorn_logging.json
 ```
+
+The API formats console logs in IST. Include `--log-config backend/uvicorn_logging.json` to cover Uvicorn supervisor messages emitted before the application loads, including with `--reload` or `--workers`. For systemd, use the project root as `WorkingDirectory` or pass an absolute config path in `ExecStart`. Use `journalctl -o cat` to view the application timestamp without the journal's own prefix.
 
 Start the **Streamlit UI** (Terminal 2):
 ```powershell

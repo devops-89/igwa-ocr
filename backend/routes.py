@@ -15,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 from backend import csrf, db, history_service
 from backend.auth import AUTH_RESPONSES, AuthenticatedRoute, AuthenticatedUser, require_user
 from backend.config import API_PREFIX, get_settings
+from backend.logging_config import configure_logging
 from backend.history_repo import parse_object_id
 from backend.history_routes import router as conversation_router
 from backend.schema import (
@@ -136,6 +137,8 @@ def get_saved_session(session_id: str, user: AuthenticatedUser = Depends(require
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    # An embedding server may replace its handlers after importing the app.
+    configure_logging()
     if get_settings().preload_rag:
         from backend.service import get_rag_provider
 
@@ -148,6 +151,7 @@ async def lifespan(_: FastAPI):
 
 
 def create_app() -> FastAPI:
+    configure_logging()
     application = FastAPI(
         title="IGWA Legal Chatbot API",
         description=(

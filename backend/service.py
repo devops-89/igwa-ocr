@@ -15,6 +15,7 @@ import uuid
 from fastapi import HTTPException
 
 from backend.config import get_settings
+from backend.logging_config import format_ist
 from backend.schema import ChatRequest
 from backend.guardrails import (
     GUARDRAIL_REFUSAL_MESSAGE,
@@ -142,8 +143,10 @@ def _audit(
 ) -> None:
     """Write an audit event without logging sensitive case contents."""
 
+    now = datetime.now(timezone.utc)
     entry = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": now.isoformat(),
+        "timestamp_ist": format_ist(now),
         "request_id": request_id,
         "action": action,
         **fields,

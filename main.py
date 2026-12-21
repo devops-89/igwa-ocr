@@ -1,8 +1,12 @@
-import datetime
+from datetime import datetime, timezone
 import threading
 import sys
 import time
 import logging
+
+from backend.logging_config import configure_logging, format_ist
+
+configure_logging()
 
 # Suppress httpx INFO logs to keep the terminal clean
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -198,7 +202,7 @@ def log_interaction(query, response, log_path=None):
         log_path = "logs/query_log.txt" if os.path.isdir("logs") else "query_log.txt"
     try:
         with open(log_path, "a", encoding="utf-8") as f:
-            f.write(f"\n[{datetime.datetime.now().isoformat()}]\n")
+            f.write(f"\n[{format_ist(datetime.now(timezone.utc))}]\n")
             f.write(f"Query: {query}\n")
             f.write(f"Response: {response}\n")
             if getattr(response, "source_nodes", None):

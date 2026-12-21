@@ -15,6 +15,9 @@ import streamlit as st
 from pypdf import PdfReader
 
 from backend.config import API_PREFIX
+from backend.logging_config import configure_logging
+
+configure_logging()
 
 # ── Suppress noisy HTTP logs ──────────────────────────────────────────────────
 logging.getLogger("httpx").setLevel(logging.WARNING)
