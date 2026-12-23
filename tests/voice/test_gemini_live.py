@@ -20,6 +20,20 @@ def test_voice_configuration_parses_env_strings(monkeypatch):
         get_settings.cache_clear()
 
 
+@pytest.mark.parametrize("language", ["en", "hi", "hinglish"])
+def test_adaptive_voice_answers_without_an_application_token_cap(language):
+    config = GeminiLiveService(Settings()).configuration(language, None)
+    assert config.max_output_tokens is None
+    assert config.generation_config is None or config.generation_config.max_output_tokens is None
+    prompt = config.system_instruction
+    assert "Speak short" not in prompt
+    assert "simple factual answers brief" in prompt
+    assert "explicit requests for a short or detailed answer" in prompt
+    assert "Where relevant and verified" in prompt
+    assert "conditions, exceptions and limitations" in prompt
+    assert "Never invent legal sections" in prompt
+
+
 def test_provider_configuration_keeps_native_audio_and_gates_tools():
     provider = GeminiLiveService(Settings())
     config = provider.configuration("hinglish", None, initial_history=True)

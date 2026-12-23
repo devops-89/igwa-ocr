@@ -7,10 +7,10 @@ read-only to confirm it still exists, is active and (when the token carries a
 ``tokenVersion``) that the token has not been revoked.
 
 The token may arrive as ``Authorization: Bearer <jwt>`` or in the access-token
-cookie. Both go through the same verification; cookie-authenticated writes must
+cookie. Both go  through the same verification; cookie-authenticated writes must
 additionally pass ``backend.csrf.enforce``.
 """
-
+ 
 import logging
 import re
 from dataclasses import dataclass

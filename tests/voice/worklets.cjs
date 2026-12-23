@@ -46,7 +46,8 @@ function render() {
   player.process([], [[output]]);
   return output;
 }
-send({ type: 'audio', generation: 0, buffer: audio });
+// An incomplete turn waits for 160 ms of audio before starting.
+for (let i = 0; i < 5; i++) send({ type: 'audio', generation: 0, buffer: audio });
 assert.equal(render()[0], .5);
 send({ type: 'reset', generation: 1 });
 send({ type: 'audio', generation: 0, buffer: audio });
@@ -56,3 +57,17 @@ assert.equal(render()[0], 0);
 send({ type: 'complete', generation: 1 });
 assert.equal(render()[0], .5);
 assert.ok(player.port.messages.some(message => message.type === 'drained'));
+
+// Stream 96 seconds in 80 ms blocks with a half-second lead.
+const block = new Int16Array(1920).fill(16384).buffer;
+const enqueue = () => send({ type: 'audio', generation: 1, buffer: block });
+player.port.messages.length = 0;
+for (let i = 0; i < 6; i++) enqueue();
+for (let i = 0; i < 1200; i++) {
+  if (i < 1194) enqueue();
+  if (i === 1193) send({ type: 'complete', generation: 1 });
+  for (let j = 0; j < 30; j++) assert.ok(render().every(sample => sample === .5));
+}
+assert.ok(render().every(sample => sample === 0));
+assert.equal(player.port.messages.filter(m => m.type === 'drained').length, 1);
+assert.ok(!player.port.messages.some(m => ['overflow', 'underrun'].includes(m.type)));
