@@ -191,3 +191,62 @@ def test_conversation_list_batches_owned_fir_metadata(hc, mongo, monkeypatch):
     schemas = hc.get("/openapi.json").json()["components"]["schemas"]
     for schema in ("ConversationSummaryListItem", "ConversationListItem"):
         assert {"case_title", "complainant_name"} <= schemas[schema]["properties"].keys()
+
+
+def test_production_lock_history(hc, mongo):
+    owner = str(hc.users["alice"])
+    cid = ObjectId("6b2bc0b136306d0f42e36f1a")
+    case = ObjectId("6b2a40c2ff81135e5c98b00a")
+    diary = ObjectId("6b2bc13586be02f6cb59dcdb")
+    lock = ObjectId("6b2bc1db86be02f6cb59dce4")
+    at = datetime(2026, 12, 23, 12, 43, 7, 111000, tzinfo=timezone.utc)
+    blob = "https://test.public.blob.vercel-storage.com"
+    case_url = f"{blob}/cases/case.pdf"
+    mongo.cases.insert_one({"_id": case, "createdById": owner, "casePdfUrl": case_url})
+    mongo.conversations.insert_one({
+        "_id": cid, "case_id": str(case), "user_id": owner, "title": "Case", "is_deleted": False,
+        "created_at": at, "updated_at": at, "last_message_at": at,
+    })
+    for number, did, mid, sequence in [(2, diary, lock, 42), (1, ObjectId(), ObjectId(), 20)]:
+        # The older pair exercises BSON references and is inserted out of order.
+        case_ref, diary_ref = (str(case), str(did)) if number == 2 else (case, did)
+        pdf = f"{blob}/diaries/{number}.pdf"
+        mongo.case_diaries.insert_one({
+            "_id": did, "caseId": case_ref, "diaryNo": number, "isLocked": True, "status": "LOCKED",
+            "createdById": owner if number == 2 else ObjectId(owner), "pdfUrl": pdf, "downloadUrl": pdf,
+            "contentRevision": 6, "pdfRevision": 6, "deletedAt": None,
+        })
+        common = {
+            "conversation_id": cid, "user_id": owner, "source": "case_diary", "status": "completed",
+            "request_id": f"case_diary/lock/{did}", "created_at": at,
+            "references": {"case_id": case_ref, "diary_id": diary_ref},
+        }
+        mongo.messages.insert_many([
+            {**common, "role": "user", "type": "text", "content": "Lock this case diary.",
+             "sequence_number": sequence - 1, "data": {"action": "diary_lock_request"}},
+            {**common, "_id": mid, "role": "assistant", "type": "diary_locked",
+             "sequence_number": sequence, "content": "Case Diary locked successfully.",
+             "data": {"is_locked": True, "status": "LOCKED", "locked_at": "2026-12-23T12:43:00.609000",
+                      "pdf_status": "current", "pdf_download_url": case_url}},
+        ])
+
+    path = f"{ROOT}/{cid}/messages"
+    assert hc.get(path, headers=hc.bob).status_code == 404
+    data = hc.get(path, headers=hc.alice).json()["data"]
+    assert data["message_count"] == 4
+    assert [t["response"]["diary_number"] for t in data["turns"]] == ["01", "02"]
+    assert data["turns"][0]["response"]["pdf_download_url"] == f"{blob}/diaries/1.pdf"
+    assert data["turns"][1] == {
+        "id": str(lock), "action": "lock_diary", "created_at": "2026-12-23T12:43:07.111Z",
+        "request": {"conversation_id": str(cid), "diary_id": str(diary)},
+        "response": {
+            "success": True, "conversation_id": str(cid), "diary_id": str(diary), "case_id": str(case),
+            "diary_number": "02", "isDiaryLocked": True, "entry_id": None,
+            "message": "Case Diary locked successfully.", "pdf_download_url": f"{blob}/diaries/2.pdf",
+        },
+    }
+    mongo.case_diaries.update_one({"_id": diary}, {"$set": {"pdfRevision": 5}})
+    assert hc.get(path, headers=hc.alice).json()["data"]["turns"][1]["response"]["pdf_download_url"] is None
+    mongo.case_diaries.update_one({"_id": diary}, {"$set": {"createdById": hc.users["bob"]}})
+    assert hc.get(path, headers=hc.alice).json()["data"]["turns"] == data["turns"][:1]
+    assert mongo.messages.count_documents({"conversation_id": cid}) == 4

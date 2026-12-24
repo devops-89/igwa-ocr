@@ -29,7 +29,7 @@ class ConversationSummary(BaseModel):
 
 class Turn(BaseModel):
     id: str
-    action: Literal["ocr", "create_case_diary", "chat", "paraphrase", "case_progress", "upload_evidence"]
+    action: Literal["ocr", "create_case_diary", "chat", "paraphrase", "case_progress", "upload_evidence", "lock_diary"]
     request: dict[str, Any]
     response: dict[str, Any]
     created_at: str
@@ -145,12 +145,12 @@ class HistoryView:
     def _diary(self, case_id, diary_id=None):
         if not case_id or (diary_id is not None and not ObjectId.is_valid(diary_id)):
             return None
-        scope = {"caseId": case_id, "deletedAt": None}
+        scope = {"caseId": {"$in": [case_id, ObjectId(case_id)]}, "deletedAt": None}
         if diary_id is not None:
             scope["_id"] = ObjectId(diary_id)
         return self.repo.database.case_diaries.find_one(
             scope, {"contentRevision": 1, "pdfRevision": 1, "pdfUrl": 1, "downloadUrl": 1,
-                    "diaryNo": 1, "diaryDate": 1, "createdAt": 1, "isLocked": 1},
+                    "createdById": 1, "diaryNo": 1, "diaryDate": 1, "createdAt": 1, "isLocked": 1},
             sort=[("diaryNo", -1), ("_id", -1)],
         )
 
@@ -317,35 +317,52 @@ class HistoryView:
             if isinstance(submitted.get("is_edited"), bool):
                 request["is_edited"] = submitted["is_edited"]
             response["data"] = {"paraphrased_text": payload.get("paraphrased_text", message.get("content", ""))}
-        elif kind in ("diary_generated", "progress_added", "evidence_added"):
-            if not case_id or refs.get("case_id") != case_id or not refs.get("diary_id"):
+        elif kind in ("diary_generated", "progress_added", "evidence_added", "diary_locked"):
+            if not case_id or str(refs.get("case_id")) != case_id or not refs.get("diary_id"):
                 return None
             diary = self.diary(case_id, refs["diary_id"])
             if diary is None:
                 return None
-            case = self.case(case_id)
-            pdf_url = (_public_blob_url(case.get("casePdfUrl")) if kind == "progress_added"
-                       else self.diary_url(diary))
-            response.update(self.message_data(case_id, message), case_id=case_id, diary_id=str(diary["_id"]),
-                            message=message.get("content", ""), pdf_download_url=pdf_url)
-            if kind == "diary_generated":
-                action = "create_case_diary"
-                response["case_diary"] = {"diary_number": payload.get("diary_number"), "entries": []}
-            elif kind == "progress_added":
-                action = "case_progress"
-                request["progress"] = previous.get("content", "")
-                response["entry_id"] = refs.get("entry_id")
-            else:
-                action = "upload_evidence"
-                files = submitted.get("files") or []
-                request.update(description=submitted.get("description"),
-                               files=[file["filename"] for file in files if file.get("filename")],
-                               evidence_category=[file["category"] for file in files if file.get("category")])
+            if kind == "diary_locked":
+                if payload.get("is_locked") is not True or diary.get("isLocked") is not True:
+                    return None
+                # Older diaries may only carry ownership through the authorized case.
+                creator = diary.get("createdById")
+                if creator is not None and str(creator) != self.owner:
+                    return None
+                action = "lock_diary"
+                request["diary_id"] = str(diary["_id"])
+                number = diary.get("diaryNo")
                 response.update(
-                    diary_no=diary.get("diaryNo"), diary_date=diary.get("diaryDate"),
-                    uploaded_at=_iso(message["created_at"]),
-                    evidence=self._evidence(case_id, str(diary["_id"]), payload.get("evidence") or []),
+                    case_id=case_id, diary_id=request["diary_id"], message=message.get("content", ""),
+                    diary_number=str(number).zfill(2) if number is not None else None,
+                    isDiaryLocked=payload["is_locked"], entry_id=refs.get("entry_id"),
+                    pdf_download_url=self.diary_url(diary),
                 )
+            else:
+                case = self.case(case_id)
+                pdf_url = (_public_blob_url(case.get("casePdfUrl")) if kind == "progress_added"
+                           else self.diary_url(diary))
+                response.update(self.message_data(case_id, message), case_id=case_id, diary_id=str(diary["_id"]),
+                                message=message.get("content", ""), pdf_download_url=pdf_url)
+                if kind == "diary_generated":
+                    action = "create_case_diary"
+                    response["case_diary"] = {"diary_number": payload.get("diary_number"), "entries": []}
+                elif kind == "progress_added":
+                    action = "case_progress"
+                    request["progress"] = previous.get("content", "")
+                    response["entry_id"] = refs.get("entry_id")
+                else:
+                    action = "upload_evidence"
+                    files = submitted.get("files") or []
+                    request.update(description=submitted.get("description"),
+                                   files=[file["filename"] for file in files if file.get("filename")],
+                                   evidence_category=[file["category"] for file in files if file.get("category")])
+                    response.update(
+                        diary_no=diary.get("diaryNo"), diary_date=diary.get("diaryDate"),
+                        uploaded_at=_iso(message["created_at"]),
+                        evidence=self._evidence(case_id, str(diary["_id"]), payload.get("evidence") or []),
+                    )
         else:
             return None
         return {"id": str(message["_id"]), "action": action, "request": request, "response": response,

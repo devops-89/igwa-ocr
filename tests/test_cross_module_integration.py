@@ -81,22 +81,32 @@ def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, 
     assert "stolen motorcycle" in context["text_excerpt"] and context["metadata"]["fir_number"] == "12/2026"
 
     case = {"_id": hc.users["alice"], "createdById": owner, "firNumber": "12/2026"}
+    url = "https://test.public.blob.vercel-storage.com/cases/locked.pdf"
+    diary_url = "https://test.public.blob.vercel-storage.com/diaries/locked.pdf"
+    case["casePdfUrl"] = url
     mongo.cases.insert_one(case)
     case_id = str(case["_id"])
     diary = diary_history.DiaryHistory.resolve(owner, output.conversation_id, case=case)
     evidence = mongo.evidences.insert_one({"caseId": case_id}).inserted_id
-    diary_id = str(mongo.case_diaries.insert_one({"caseId": case_id, "diaryNo": 1}).inserted_id)
+    diary_id = str(mongo.case_diaries.insert_one({"caseId": case_id, "diaryNo": 1, "isLocked": True,
+                                                    "pdfUrl": diary_url}).inserted_id)
     operations = [
         ("generation", ("text", "diary_generated"), {"case_id": case_id}),
         ("progress", ("progress_request", "progress_added"), {"case_id": case_id}),
         ("evidence", ("evidence_upload", "evidence_added"), {"case_id": case_id, "evidence_id": str(evidence)}),
-        ("lock", ("text", "diary_locked"), {"case_id": case_id}),
+        ("lock/" + diary_id, ("text", "diary_locked"), {"case_id": case_id, "diary_id": diary_id}),
     ]
     for operation_id, (request_type, result_type), refs in operations:
-        assert diary.record(operation_id, case_id, [
+        lock = result_type == "diary_locked"
+        data = {"is_locked": True, "status": "LOCKED", "pdf_download_url": url} if lock else {}
+        events = [
             ("user", request_type, operation_id, refs, {}),
-            ("assistant", result_type, f"{operation_id} completed", {**refs, "diary_id": diary_id}, {}),
-        ])
+            ("assistant", result_type, "Case Diary locked successfully." if lock else f"{operation_id} completed",
+             {**refs, "diary_id": diary_id}, data),
+        ]
+        assert diary.record(operation_id, case_id, events)
+        if lock:
+            assert diary.record(operation_id, case_id, events)
 
     assert diary.record_paraphrase("rewrite-1", "Original text.", "Rewritten text.") == "Rewritten text."
     flutter_path = f"/python/chat/conversations/{output.conversation_id}/messages"
@@ -115,8 +125,15 @@ def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, 
     assert older.json()["data"]["messages"] == timeline[-4:-2]
     detail = hc.get(flutter_path, headers=hc.alice).json()["data"]
     assert [turn["action"] for turn in detail["turns"]] == [
-        "ocr", "chat", "create_case_diary", "case_progress", "upload_evidence", "paraphrase",
+        "ocr", "chat", "create_case_diary", "case_progress", "upload_evidence", "lock_diary", "paraphrase",
     ]
+    locked = detail["turns"][-2]
+    assert locked["request"] == {"conversation_id": output.conversation_id, "diary_id": diary_id}
+    assert locked["response"] == {
+        "success": True, "conversation_id": output.conversation_id, "case_id": case_id,
+        "diary_id": diary_id, "diary_number": "01", "isDiaryLocked": True, "entry_id": None,
+        "pdf_download_url": diary_url, "message": "Case Diary locked successfully.",
+    }
     turn = detail["turns"][-1]
     assert turn["request"]["text"] == "Original text."
     assert turn["response"]["data"]["paraphrased_text"] == "Rewritten text."
@@ -127,6 +144,10 @@ def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, 
     doc = mongo.conversations.find_one()
     assert doc["case_id"] == case_id and doc["document_id"] is None and doc["message_count"] == 14
     assert mongo.ocr_documents.find_one({"document_id": doc_id}) == stored_ocr
+
+    mongo.case_diaries.update_one({"caseId": case_id}, {"$set": {"isLocked": False}})
+    unverified = hc.get(flutter_path, headers=hc.alice).json()["data"]
+    assert all(turn["action"] != "lock_diary" for turn in unverified["turns"])
 
     diary_first = diary_history.DiaryHistory.resolve(owner, None, case=case)
     diary_record = mongo.conversations.find_one({"_id": diary_first.conversation_id})

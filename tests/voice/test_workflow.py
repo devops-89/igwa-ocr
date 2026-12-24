@@ -232,6 +232,8 @@ def flow(voice, mongo, monkeypatch):
         elif path.endswith("/progress"):
             response["entry_id"] = str(ObjectId())
         elif path.endswith("/lock"):
+            if state.get("lock_error") == "failed":
+                return {"success": False, "status": "failed"}
             state["locked"] = response["is_locked"] = True
         else:
             raise AssertionError(path)
@@ -256,7 +258,8 @@ def flow(voice, mongo, monkeypatch):
     "गवाह के बयान दर्ज कइल गइल।",
     "সাক্ষীর বক্তব্য নথিভুক্ত করা হয়েছে।",
 ])
-def test_upload_fir_diary_progress_and_confirmed_lock(flow, progress, mongo):
+@pytest.mark.parametrize("lock_error", [None, "timeout", "failed"])
+def test_upload_fir_diary_progress_and_confirmed_lock(flow, progress, mongo, lock_error):
     user, cid, case, other, doc, foreign, state, requests, events, build = flow
     orchestration, tool = build()
 
@@ -307,7 +310,17 @@ def test_upload_fir_diary_progress_and_confirmed_lock(flow, progress, mongo):
         assert not (await reconnected.confirm(confirmation, False))[1]["ok"]
         assert not state["locked"]
         assert (await resumed_tools.execute("9", "lock_diary", {}))["code"] == "CONFIRMATION_REQUIRED"
-        assert (await reconnected.confirm(events[-1][1]["confirmation_id"], True))[1]["is_locked"]
+        confirmation = events[-1][1]["confirmation_id"]
+        state["lock_error"] = lock_error
+        state["fail_post"] = lock_error == "timeout"
+        result = (await reconnected.confirm(confirmation, True))[1]
+        if lock_error:
+            assert result["code"] == "WRITE_OUTCOME_UNKNOWN"
+            assert not state["locked"]
+            assert mongo.messages.count_documents({"type": "diary_locked"}) == 0
+            return
+        assert result["is_locked"]
+        await reconnected.confirm(confirmation, True)
         assert len(requests) == 3
         assert mongo.voice_workflow_requests.count_documents({"result.api_response": {"$exists": True}}) == 0
         assert mongo.voice_workflow_requests.count_documents({"result.ok": True}) == 3
