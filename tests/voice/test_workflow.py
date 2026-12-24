@@ -35,6 +35,7 @@ def test_write_pdf_matches_exact_affected_rest_row(flow, monkeypatch, operation,
     user, cid, case, foreign_case, doc, _, _, _, _, build = flow
     orchestration, _ = build()
     affected, other = str(ObjectId()), str(ObjectId())
+    details = {"diary_id": affected, "diaryNo": "02", "isDiaryLocked": variant == "lock"}
     lookup_calls, write_calls = [], []
     path = {"generate_case_diary": "/python/api/process-fir-payload",
             "add_case_progress": f"/python/api/case/{case}/progress",
@@ -60,7 +61,7 @@ def test_write_pdf_matches_exact_affected_rest_row(flow, monkeypatch, operation,
         assert method == "POST" and route == path and bearer == orchestration.access.token
         write_calls.append(route)
         result = {
-            "success": True, "conversation_id": cid, "case_id": case, "diary_id": affected,
+            "success": True, "conversation_id": cid, "case_id": case, "diary_id": affected, "diary_details": details,
             "entry_id": str(ObjectId()), "db_saved": True, "diary_reused": variant == "reuse",
             "pdf_status": "failed" if variant == "failed" else "current",
             "case_pdf_url": "https://example.invalid/older-case.pdf" if case_url else None,
@@ -85,6 +86,7 @@ def test_write_pdf_matches_exact_affected_rest_row(flow, monkeypatch, operation,
     result = asyncio.run(orchestration.submit(user, action))
     expected = None if variant in ("missing", "failed") else DIARY_PDF
     assert result["ok"] and result["diary_id"] == affected and result["diary_pdf_url"] == expected
+    assert result["diary_details"] == details
     assert result["api_response"]["diary_id"] == affected
     assert result["api_response"]["case_pdf_url"] != case_url or case_url is None
     assert result["api_response_source"] == "downstream"

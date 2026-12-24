@@ -127,8 +127,15 @@ def _case_data(case):
     return {"id": str(case["_id"]), **data, "casePdfUrl": _public_blob_url(case.get("casePdfUrl"))}
 
 
+_DIARY_FIELDS = {key: 1 for key in (
+    "contentRevision", "pdfRevision", "pdfUrl", "downloadUrl", "createdById",
+    "diaryNo", "diaryDate", "createdAt", "isLocked",
+)}
+
+
 class HistoryView:
     def __init__(self, repo, owner, base_url):
+        self._turn_diaries = {}
         self.repo = repo
         self.owner = owner
         self.base_url = base_url.rstrip("/")
@@ -145,12 +152,13 @@ class HistoryView:
     def _diary(self, case_id, diary_id=None):
         if not case_id or (diary_id is not None and not ObjectId.is_valid(diary_id)):
             return None
+        if diary_id is not None and case_id in self._turn_diaries:
+            return self._turn_diaries[case_id].get(ObjectId(diary_id))
         scope = {"caseId": {"$in": [case_id, ObjectId(case_id)]}, "deletedAt": None}
         if diary_id is not None:
             scope["_id"] = ObjectId(diary_id)
         return self.repo.database.case_diaries.find_one(
-            scope, {"contentRevision": 1, "pdfRevision": 1, "pdfUrl": 1, "downloadUrl": 1,
-                    "createdById": 1, "diaryNo": 1, "diaryDate": 1, "createdAt": 1, "isLocked": 1},
+            scope, _DIARY_FIELDS,
             sort=[("diaryNo", -1), ("_id", -1)],
         )
 
@@ -220,7 +228,15 @@ class HistoryView:
         uploads = []
         pending = {}
         if messages is None:
-            messages = self.repo.messages.find(scope).sort("sequence_number", 1)
+            messages = list(self.repo.messages.find(scope).sort("sequence_number", 1))
+            if case_id:
+                ids = {ObjectId(ref["diary_id"]) for message in messages
+                       if (ref := message.get("references")) and str(ref.get("case_id")) == case_id
+                       and ObjectId.is_valid(ref.get("diary_id"))}
+                self._turn_diaries[case_id] = {d["_id"]: d for d in self.repo.database.case_diaries.find(
+                    {"caseId": {"$in": [case_id, ObjectId(case_id)]}, "deletedAt": None, "_id": {"$in": list(ids)}},
+                    _DIARY_FIELDS,
+                )} if ids else {}
         for message in messages:
             source = message.get("source") or "chatbot"
             sequence = message["sequence_number"]
@@ -363,6 +379,12 @@ class HistoryView:
                         uploaded_at=_iso(message["created_at"]),
                         evidence=self._evidence(case_id, str(diary["_id"]), payload.get("evidence") or []),
                     )
+            response.pop("diary_details", None)
+            number, locked = diary.get("diaryNo"), diary.get("isLocked")
+            if str(number).isdigit() and isinstance(locked, bool):
+                response["diary_details"] = {
+                    "diary_id": str(diary["_id"]), "diaryNo": str(number).zfill(2), "isDiaryLocked": locked,
+                }
         else:
             return None
         return {"id": str(message["_id"]), "action": action, "request": request, "response": response,

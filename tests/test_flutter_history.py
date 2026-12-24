@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 from bson import ObjectId
 
@@ -124,6 +125,19 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
     mongo.case_diaries.update_one({"_id": diary}, {"$set": {"pdfRevision": 4, "pdfUrl": updated_url}})
     detail = hc.get(f"{ROOT}/{cid}/messages", headers=hc.alice).json()["data"]
     assert detail["latest_diary_url"] == updated_url
+    assert all("diary_details" not in t["response"] for t in detail["turns"])
+    for locked in (False, True):
+        mongo.case_diaries.update_one({"_id": diary}, {"$set": {"isLocked": locked}})
+        if locked:
+            mongo.case_diaries.insert_one({"caseId": case_id, "diaryNo": 2, "isLocked": False})
+        turns = hc.get(f"{ROOT}/{cid}/messages", headers=hc.alice).json()["data"]["turns"]
+        for turn in turns:
+            if turn["action"] in ("create_case_diary", "case_progress", "upload_evidence"):
+                assert turn["response"]["diary_details"] == {
+                    "diary_id": str(diary), "diaryNo": "01", "isDiaryLocked": locked,
+                }
+            else:
+                assert "diary_details" not in turn["response"]
     assert detail["turns"][1]["response"]["pdf_download_url"] == updated_url
     assert detail["turns"][3]["response"]["pdf_download_url"] == updated_case_url
     mongo.cases.update_one({"_id": case}, {"$set": {"createdById": str(hc.users["bob"])}})
@@ -232,7 +246,10 @@ def test_production_lock_history(hc, mongo):
 
     path = f"{ROOT}/{cid}/messages"
     assert hc.get(path, headers=hc.bob).status_code == 404
-    data = hc.get(path, headers=hc.alice).json()["data"]
+    with patch.object(mongo.case_diaries, "find", wraps=mongo.case_diaries.find) as queries:
+        data = hc.get(path, headers=hc.alice).json()["data"]
+    # One latest-diary lookup for the summary and one batch for both referenced diaries.
+    assert queries.call_count == 2
     assert data["message_count"] == 4
     assert [t["response"]["diary_number"] for t in data["turns"]] == ["01", "02"]
     assert data["turns"][0]["response"]["pdf_download_url"] == f"{blob}/diaries/1.pdf"
@@ -241,6 +258,7 @@ def test_production_lock_history(hc, mongo):
         "request": {"conversation_id": str(cid), "diary_id": str(diary)},
         "response": {
             "success": True, "conversation_id": str(cid), "diary_id": str(diary), "case_id": str(case),
+            "diary_details": {"diary_id": str(diary), "diaryNo": "02", "isDiaryLocked": True},
             "diary_number": "02", "isDiaryLocked": True, "entry_id": None,
             "message": "Case Diary locked successfully.", "pdf_download_url": f"{blob}/diaries/2.pdf",
         },

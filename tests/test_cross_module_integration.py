@@ -127,9 +127,13 @@ def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, 
     assert [turn["action"] for turn in detail["turns"]] == [
         "ocr", "chat", "create_case_diary", "case_progress", "upload_evidence", "lock_diary", "paraphrase",
     ]
+    details = {"diary_id": diary_id, "diaryNo": "01", "isDiaryLocked": True}
+    for operation in detail["turns"][2:6]:
+        assert operation["response"]["diary_details"] == details
     locked = detail["turns"][-2]
     assert locked["request"] == {"conversation_id": output.conversation_id, "diary_id": diary_id}
     assert locked["response"] == {
+        "diary_details": details,
         "success": True, "conversation_id": output.conversation_id, "case_id": case_id,
         "diary_id": diary_id, "diary_number": "01", "isDiaryLocked": True, "entry_id": None,
         "pdf_download_url": diary_url, "message": "Case Diary locked successfully.",

@@ -27,6 +27,7 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
     owner = str(client.users["alice"])
     case = str(mongo.cases.insert_one({"createdById": owner}).inserted_id)
     diary_id = str(ObjectId())
+    details = {"diary_id": diary_id, "diaryNo": "01", "isDiaryLocked": False}
     cid = None
     references = []
     posts = []
@@ -73,7 +74,7 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
             return {"case_id": case, "pdf_download_url": url,
                     **({} if download_only else {"case_pdf_url": url}),
                     "case_pdf_status": "failed" if posts and variant == "case_pdf_failed" else "current",
-                    "diaries": [{"case_id": case, "diary_id": diary_id, "is_locked": False,
+                    "diaries": [{"case_id": case, "diary_id": diary_id, "diary_details": details, "is_locked": False,
                                                    "pdf_url": "https://example.test/diary.pdf", "pdf_status": "current"}]}
         assert path == f"/python/api/case/{case}/evidence"
         return {"case_id": case, "evidence": references, "count": len(references)}
@@ -178,6 +179,7 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
                 assert outcome["count"] == len(parts) and outcome["evidence_ids"] == ids
                 assert outcome["categories"] == sorted({part[3] for part in parts})
                 assert outcome["pdf_download_url"] == (None if variant == "case_pdf_failed" else cumulative)
+                assert outcome["diary_details"] == details
                 assert outcome["diary"]["diary_id"] == diary_id
                 assert "pdf_revision" in outcome["diary"]
                 assert "pdf_url_hash" in outcome["diary"]

@@ -88,6 +88,14 @@ def normalize_diary(source, case_id, diary_id, *, write=False, record=None, list
     if not isinstance(diary_status, str) or not diary_status:
         diary_status = "LOCKED" if locked is True else "OPEN" if locked is False else None
     result = {key: authority[key] for key in DIARY_FIELDS if key in authority}
+    for candidate in (authority, source):
+        details = candidate.get("diary_details")
+        if (isinstance(details, dict) and diary_id and details.get("diary_id") == diary_id
+                and isinstance(details.get("diaryNo"), str) and details["diaryNo"].isdigit()
+                and isinstance(details.get("isDiaryLocked"), bool)):
+            result["diary_details"] = {"diary_id": diary_id, "diaryNo": details["diaryNo"].zfill(2),
+                                       "isDiaryLocked": details["isDiaryLocked"]}
+            break
     result.update(case_id=case_id, diary_id=diary_id, status=diary_status, diary_status=diary_status,
                   pdf_status=status, diary_pdf_url=selected, pdf_url=selected, pdf_url_hash=url_hash(selected))
     result.update(case_pdf(listing if listing is not None else source, case_id,
