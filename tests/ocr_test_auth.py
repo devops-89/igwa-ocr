@@ -12,7 +12,8 @@ JWT_SECRET = "test-only-ocr-access-secret-for-hs256"
 
 def token(user_id=USER_ID, *, secret=JWT_SECRET, **claims):
     return jwt.encode(
-        {"sub": user_id, "exp": int(time.time()) + 600, "tokenType": "access", "tokenVersion": 1, **claims},
+        {"sub": user_id, "exp": int(time.time()) + 600, "tokenType": "access", "tokenVersion": 1,
+         "state": "bihar", "stateIsoCode": "br", **claims},
         secret,
         algorithm="HS256",
     )

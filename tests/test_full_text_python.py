@@ -177,7 +177,7 @@ def test_uncountable_input_skips_the_guard_like_before(env, monkeypatch):
 def test_performance_logging_covers_every_stage(env, caplog):
     env({"pages": [{"page_number": 1, "text": EN}], "metadata": META})
     with caplog.at_level(logging.INFO):
-        asyncio.run(service.process_upload(FakeFile(pdf(1)), __import__("fastapi").BackgroundTasks(), user_id=USER_ID))
+        asyncio.run(service.process_upload(FakeFile(pdf(1)), __import__("fastapi").BackgroundTasks(), user_id=USER_ID, tenant_id="br"))
     text = caplog.text
     assert "Gemini OCR timing: api=" in text and "json_parse=" in text
     assert "OCR timing: provider=gemini call=" in text and "parse_validate=" in text and "full_text_join=" in text

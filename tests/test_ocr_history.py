@@ -30,7 +30,8 @@ def post(cid=None, *, headers=None, files=None):
 def existing(db, **changes):
     now = datetime.now(timezone.utc)
     oid = db.conversations.insert_one({
-        "user_id": USER_ID, "is_deleted": False, "title": "New Conversation", "title_source": "default",
+        "user_id": USER_ID, "tenantId": "br", "is_deleted": False,
+        "title": "New Conversation", "title_source": "default",
         "created_at": now, "updated_at": now, "last_message_at": now, "message_count": 0,
         "next_sequence": 1, "document_id": None, "case_id": None, **changes,
     }).inserted_id
@@ -63,7 +64,7 @@ def test_new_continuing_and_independent_conversations(pipeline, mock_mongo):
 
 def test_old_chatbot_and_case_diary_conversations_are_compatible(pipeline, mock_mongo):
     db = mock_mongo.Igwa
-    case_id = db.cases.insert_one({"createdById": ObjectId(USER_ID), "firNumber": "123"}).inserted_id
+    case_id = db.cases.insert_one({"createdById": ObjectId(USER_ID), "tenantId": "br", "firNumber": "123"}).inserted_id
     chatbot = existing(db, title="My existing chat", title_source="manual")
     diary = existing(db, case_id=str(case_id), title="Case diary", title_source="auto")
     for cid in (chatbot, diary):
@@ -78,7 +79,7 @@ def test_old_chatbot_and_case_diary_conversations_are_compatible(pipeline, mock_
 @pytest.mark.parametrize(("bad_id", "expected"), [
     ("malformed", 404), ("empty", 404), ("literal_null", 404), ("missing", 404),
     ("deleted", 404), ("foreign", 404), ("conflicting_id", 409),
-    ("foreign_case", 404), ("evidence", 409), ("ambiguous_form", 404),
+    ("foreign_case", 404), ("evidence", 409), ("unstamped_evidence", 404), ("ambiguous_form", 404),
 ])
 def test_invalid_conversations_do_not_run_ocr_or_write(bad_id, expected, pipeline, mock_mongo):
     db = mock_mongo.Igwa
@@ -91,12 +92,13 @@ def test_invalid_conversations_do_not_run_ocr_or_write(bad_id, expected, pipelin
         cid = existing(db, user_id=OTHER_USER_ID)
     if bad_id == "conflicting_id":
         cid = existing(db, conversation_id=str(ObjectId()))
-    if bad_id in {"foreign_case", "evidence"}:
+    if bad_id in {"foreign_case", "evidence", "unstamped_evidence"}:
         owner = OTHER_USER_ID if bad_id == "foreign_case" else USER_ID
-        case_id = str(db.cases.insert_one({"createdById": owner}).inserted_id)
-        if bad_id == "evidence":
-            db.evidences.insert_one({"caseId": case_id, "evidenceId": "evidence-ref"})
-        cid = existing(db, case_id=case_id, document_id="evidence-ref" if bad_id == "evidence" else None)
+        case_id = str(db.cases.insert_one({"createdById": owner, "tenantId": "br"}).inserted_id)
+        if bad_id.endswith("evidence"):
+            stamp = {"tenantId": "br"} if bad_id == "evidence" else {}
+            db.evidences.insert_one({"caseId": case_id, "evidenceId": "evidence-ref", **stamp})
+        cid = existing(db, case_id=case_id, document_id="evidence-ref" if bad_id.endswith("evidence") else None)
     initial = list(db.conversations.find({}))
     if bad_id == "ambiguous_form":
         response = post(files=[part("sample.pdf", pdf(1), "application/pdf"),
@@ -119,7 +121,7 @@ def test_conflicting_fir_case_leaves_existing_conversation_untouched(number, sta
         document_class="FIR", fir_number=number, police_station=station,
     ))
     case_id = db.cases.insert_one({
-        "createdById": USER_ID, "firNumber": "100/2026", "policeStation": {"en": "First"},
+        "createdById": USER_ID, "tenantId": "br", "firNumber": "100/2026", "policeStation": {"en": "First"},
     }).inserted_id
     cid = existing(db, case_id=str(case_id))
     assert post(cid).status_code == 409
@@ -156,7 +158,7 @@ def test_background_retry_updates_existing_result_and_preserves_manual_title(tit
     assert db.ocr_documents.find_one({"document_id": body["document_id"]})["ocr_data"]["full_text"] == TEXT
     pipeline[1].return_value = OCRMetadata(document_class="FIR", fir_number="123/2026"), "model"
     for _ in range(2):
-        asyncio.run(service.process_metadata_background(body["job_id"], TEXT, user_id=USER_ID, conversation_id=cid))
+        asyncio.run(service.process_metadata_background(body["job_id"], TEXT, user_id=USER_ID, tenant_id="br", conversation_id=cid))
     updated = db.messages.find_one(message_filter)
     assert updated["_id"] == failed["_id"] and updated["data"]["metadata_status"] == "completed"
     assert db.messages.count_documents({}) == 2
@@ -183,7 +185,7 @@ def test_background_does_not_recreate_or_update_deleted_conversation(pipeline, m
 
 def test_late_fir_mismatch_keeps_case_link_and_title(pipeline, mock_mongo):
     db = mock_mongo.Igwa
-    case_id = db.cases.insert_one({"createdById": USER_ID, "firNumber": "100/2026"}).inserted_id
+    case_id = db.cases.insert_one({"createdById": USER_ID, "tenantId": "br", "firNumber": "100/2026"}).inserted_id
     cid = existing(db, case_id=str(case_id))
     pipeline[1].return_value = OCRMetadata(document_class="FIR", fir_number="200/2026"), "model"
     response = post(cid)
@@ -198,7 +200,8 @@ def test_concurrent_uploads_continue_sequence_after_existing_chat(pipeline, mock
     db = mock_mongo.Igwa
     cid = existing(db, message_count=1, next_sequence=2)
     db.messages.insert_one({
-        "conversation_id": ObjectId(cid), "user_id": USER_ID, "status": "completed", "sequence_number": 1,
+        "conversation_id": ObjectId(cid), "user_id": USER_ID, "tenantId": "br",
+        "status": "completed", "sequence_number": 1,
         "role": "user", "request_id": "example-chat",
     })
     with ThreadPoolExecutor(max_workers=3) as executor:

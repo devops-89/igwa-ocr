@@ -298,14 +298,15 @@ async def _process_validated_document(
 
 async def process_upload(
     files: UploadFile | list[UploadFile], background_tasks: BackgroundTasks, *,
-    user_id: str, conversation_id: str | None = None, original_uploads: OriginalUploads | None = None,
+    user_id: str, tenant_id: str, conversation_id: str | None = None,
+    original_uploads: OriginalUploads | None = None,
 ) -> OCRUploadResponse:
     """Run OCR, store the job, schedule metadata extraction if needed and return immediately."""
     request_started = time.perf_counter()
     settings = get_settings()
     document = await _read_document(files if isinstance(files, list) else [files], settings.max_file_size_bytes)
     try:
-        conversation = await run_in_threadpool(history.resolve, user_id, conversation_id)
+        conversation = await run_in_threadpool(history.resolve, user_id, tenant_id, conversation_id)
     except PyMongoError as exc:
         logger.error("OCR conversation lookup failed: %s", type(exc).__name__)
         raise HTTPException(503, "Conversation history is unavailable.") from None
@@ -315,7 +316,9 @@ async def process_upload(
     if (original_uploads is not None and settings.blob_read_write_token.get_secret_value().strip()
             and mime_type == "application/pdf" and isinstance(data, bytes)):
         try:
-            original_file, committed = original_uploads.offer(settings, document_id, user_id, names[0], data)
+            original_file, committed = original_uploads.offer(
+                settings, document_id, user_id, tenant_id, names[0], data
+            )
         except Exception as exc:
             logger.warning("event=ocr_original_schedule_failed document_id=%s error=%s",
                            document_id, type(exc).__name__)
@@ -337,7 +340,7 @@ async def process_upload(
     if record.metadata_status == MetadataStatus.PENDING:
         background_tasks.add_task(
             process_metadata_background, record.document_id, record.ocr_data.full_text,
-            record.ocr_data.pages, user_id=user_id, conversation_id=conversation.id,
+            record.ocr_data.pages, user_id=user_id, tenant_id=tenant_id, conversation_id=conversation.id,
         )
         logger.info("job=%s Metadata scheduled", record.job_id)
     logger.info("job=%s OCR API total response time=%.2fs", record.job_id, time.perf_counter() - request_started)
@@ -375,7 +378,7 @@ async def _persist_upload(
 
 async def process_metadata_background(
     document_id: str, ocr_text: str, pages: list[OCRPage] | None = None, *,
-    user_id: str, conversation_id: str | None = None,
+    user_id: str, tenant_id: str, conversation_id: str | None = None,
 ) -> None:
     """Extract metadata in the background and record the result on the same job.
 
@@ -388,7 +391,8 @@ async def process_metadata_background(
         ocr_text = build_marked_text(pages)
     try:
         claimed = await run_in_threadpool(
-            storage.update_metadata, document_id, user_id=user_id, conversation_id=conversation_id,
+            storage.update_metadata, document_id, user_id=user_id, tenant_id=tenant_id,
+            conversation_id=conversation_id,
             metadata_status=MetadataStatus.PROCESSING,
         )
     except PyMongoError as exc:
@@ -423,7 +427,8 @@ async def process_metadata_background(
         )
     try:
         await run_in_threadpool(
-            history.finish_metadata, document_id, user_id=user_id, conversation_id=conversation_id, **changes,
+            history.finish_metadata, document_id, user_id=user_id, tenant_id=tenant_id,
+            conversation_id=conversation_id, **changes,
         )
     except (DocumentTooLarge, PyMongoError) as exc:
         logger.error("job=%s Metadata storage write failed: %s", job_id, type(exc).__name__)
@@ -432,7 +437,8 @@ async def process_metadata_background(
             error = storage.METADATA_SIZE_ERROR
         try:
             await run_in_threadpool(
-                history.finish_metadata, document_id, user_id=user_id, conversation_id=conversation_id,
+                history.finish_metadata, document_id, user_id=user_id, tenant_id=tenant_id,
+                conversation_id=conversation_id,
                 metadata_status=MetadataStatus.FAILED, metadata_error=error, isFir=False,
             )
         except (DocumentTooLarge, PyMongoError) as fallback_exc:
@@ -442,8 +448,8 @@ async def process_metadata_background(
             logger.info("job=%s Metadata completed provider=%s duration=%.2fs", job_id, model, elapsed)
 
 
-def get_metadata_status(job_id: str, *, user_id: str) -> MetadataStatusResponse:
-    record = _get_stored_result("job_id", job_id, user_id=user_id)
+def get_metadata_status(job_id: str, *, user_id: str, tenant_id: str) -> MetadataStatusResponse:
+    record = _get_stored_result("job_id", job_id, user_id=user_id, tenant_id=tenant_id)
     return MetadataStatusResponse(
         job_id=job_id,
         conversation_id=record.conversation_id,
@@ -455,14 +461,14 @@ def get_metadata_status(job_id: str, *, user_id: str) -> MetadataStatusResponse:
     )
 
 
-def get_ocr_result(document_id: str, *, user_id: str) -> OCRResultResponse:
+def get_ocr_result(document_id: str, *, user_id: str, tenant_id: str) -> OCRResultResponse:
     logger.info("OCR result requested: document_id=%s", document_id)
-    return _get_stored_result("document_id", document_id, user_id=user_id)
+    return _get_stored_result("document_id", document_id, user_id=user_id, tenant_id=tenant_id)
 
 
-def _get_stored_result(field: str, identifier: str, *, user_id: str) -> OCRResultResponse:
+def _get_stored_result(field: str, identifier: str, *, user_id: str, tenant_id: str) -> OCRResultResponse:
     try:
-        result = storage.find(field, identifier, user_id=user_id)
+        result = storage.find(field, identifier, user_id=user_id, tenant_id=tenant_id)
     except PyMongoError as exc:
         logger.error("OCR storage read failed: %s", type(exc).__name__)
         raise HTTPException(status_code=503, detail="OCR storage is unavailable") from None

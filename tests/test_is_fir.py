@@ -80,7 +80,7 @@ def env(monkeypatch):
 def upload():
     async def go():
         tasks = BackgroundTasks()
-        resp = await service.process_upload(FakeFile(), tasks, user_id=USER_ID)
+        resp = await service.process_upload(FakeFile(), tasks, user_id=USER_ID, tenant_id="br")
         return resp, tasks
 
     return asyncio.run(go())
@@ -179,9 +179,9 @@ def test_background_gemini_text_only_fallback_classifies_and_updates_every_endpo
     assert resp.isFir is False  # not known yet
     asyncio.run(tasks())
     assert [r[0] for r in g.requests] == [GeminiOCRResult, OCRMetadata]  # one extra request only because metadata was missing
-    status = service.get_metadata_status(resp.job_id, user_id=USER_ID)
+    status = service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br")
     assert status.isFir is True and status.metadata_status == MetadataStatus.COMPLETED
-    assert service.get_ocr_result(resp.job_id, user_id=USER_ID).isFir is True
+    assert service.get_ocr_result(resp.job_id, user_id=USER_ID, tenant_id="br").isFir is True
 
 
 def test_groq_ocr_then_background_metadata_classifies_application_as_false(env, monkeypatch):
@@ -194,8 +194,8 @@ def test_groq_ocr_then_background_metadata_classifies_application_as_false(env, 
     resp, tasks = upload()
     assert resp.ocr_provider == "groq" and resp.isFir is False and env.state["groq_ocr"] == 1
     asyncio.run(tasks())
-    assert service.get_metadata_status(resp.job_id, user_id=USER_ID).isFir is False
-    assert service.get_metadata_status(resp.job_id, user_id=USER_ID).metadata_status == MetadataStatus.COMPLETED
+    assert service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br").isFir is False
+    assert service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br").metadata_status == MetadataStatus.COMPLETED
 
 
 def test_groq_ocr_then_background_gemini_classifies_fir_as_true(env):
@@ -209,7 +209,7 @@ def test_groq_ocr_then_background_gemini_classifies_fir_as_true(env):
     km._manager.reset()  # clear the short shared-failure window left by the OCR error
     asyncio.run(tasks())
     assert [r[0] for r in g.requests] == [GeminiOCRResult, OCRMetadata]
-    assert service.get_metadata_status(resp.job_id, user_id=USER_ID).isFir is True
+    assert service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br").isFir is True
 
 
 def test_groq_metadata_fallback_returns_classification(env, monkeypatch):
@@ -221,7 +221,7 @@ def test_groq_metadata_fallback_returns_classification(env, monkeypatch):
     monkeypatch.setattr(groq_client, "extract_metadata", groq_meta)
     resp, tasks = upload()
     asyncio.run(tasks())
-    status = service.get_metadata_status(resp.job_id, user_id=USER_ID)
+    status = service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br")
     assert status.metadata_provider == "grq" and status.isFir is True
     assert "document_class" not in status.metadata.model_dump()
 
@@ -236,7 +236,7 @@ def test_groq_without_classification_gives_false_and_logs_it(env, monkeypatch, c
     resp, tasks = upload()
     with caplog.at_level(logging.INFO):
         asyncio.run(tasks())
-    assert service.get_metadata_status(resp.job_id, user_id=USER_ID).isFir is False
+    assert service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br").isFir is False
     assert "classification unresolved (missing)" in caplog.text
 
 
@@ -268,7 +268,7 @@ def test_failed_background_metadata_is_false_with_a_failure_log(env, monkeypatch
     resp, tasks = upload()
     with caplog.at_level(logging.INFO):
         asyncio.run(tasks())
-    status = service.get_metadata_status(resp.job_id, user_id=USER_ID)
+    status = service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br")
     assert status.metadata_status == MetadataStatus.FAILED and status.isFir is False
     assert "classification failed" in caplog.text
 
@@ -284,4 +284,4 @@ def test_jobs_do_not_share_classification(env):
     a, _ = upload()
     env(combined={"pages": PAGES, "metadata": meta("APPLICATION")})
     b, _ = upload()
-    assert service.get_ocr_result(a.job_id, user_id=USER_ID).isFir is True and service.get_ocr_result(b.job_id, user_id=USER_ID).isFir is False
+    assert service.get_ocr_result(a.job_id, user_id=USER_ID, tenant_id="br").isFir is True and service.get_ocr_result(b.job_id, user_id=USER_ID, tenant_id="br").isFir is False

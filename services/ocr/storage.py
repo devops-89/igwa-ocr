@@ -10,6 +10,7 @@ from pymongo.errors import DocumentTooLarge, OperationFailure
 from pymongo.write_concern import WriteConcern
 
 from config.database import get_mongo_client
+from services.ocr.legacy_bihar import legacy_user, read_scope
 from services.ocr.schemas import MetadataStatus, OCRResultResponse, OCRUploadResponse
 
 _MAX_BSON_SIZE = 16 * 1024 * 1024
@@ -39,10 +40,10 @@ def prepare_collection():
 
 def insert(
     response: OCRUploadResponse, created_at: datetime, updated_at: datetime, *,
-    user_id: str, session=None, original_file: dict | None = None,
+    user_id: str, tenant_id: str, session=None, original_file: dict | None = None,
 ) -> None:
     document = response.model_dump(mode="json")
-    document.update(user_id=user_id, created_at=created_at, updated_at=updated_at)
+    document.update(user_id=user_id, tenantId=tenant_id, created_at=created_at, updated_at=updated_at)
     # Include the BSON overhead of the ObjectId PyMongo will add during insert.
     size = len(BSON.encode({"_id": ObjectId(), **document}))
     if response.metadata_status == MetadataStatus.PENDING:
@@ -56,14 +57,24 @@ def insert(
     collection.insert_one(document, session=session)
 
 
-def find(field: str, identifier: str, *, user_id: str) -> OCRResultResponse | None:
-    document = _collection().find_one({field: identifier, "user_id": user_id})
+def find(field: str, identifier: str, *, user_id: str, tenant_id: str) -> OCRResultResponse | None:
+    document = _collection().find_one({field: identifier, "user_id": user_id, **read_scope(user_id, tenant_id)})
+    if document is not None and legacy_user.get() == user_id:
+        if document.get("deleted_at") is not None:
+            return None
+        cid = document.get("conversation_id")
+        if cid is not None:
+            from services.ocr.history import Conversation
+            if not isinstance(cid, str) or not ObjectId.is_valid(cid):
+                return None
+            parent = Conversation(user_id, tenant_id, ObjectId(cid))
+            parent.authorized_case(parent.owned())
     return OCRResultResponse.model_validate(document) if document is not None else None
 
 
-def update_original_file(document_id: str, *, user_id: str, original_file: dict) -> bool:
+def update_original_file(document_id: str, *, user_id: str, tenant_id: str, original_file: dict) -> bool:
     """Publish storage state to an existing owned OCR record without touching OCR fields."""
-    query = {"document_id": document_id, "user_id": user_id,
+    query = {"document_id": document_id, "user_id": user_id, **read_scope(user_id, tenant_id),
              "original_file.upload_status": {"$in": ["pending", "uploading"]}}
     if original_file.get("upload_status") == "uploading":
         # A status write already running in a thread may finish after cancellation.
@@ -74,7 +85,8 @@ def update_original_file(document_id: str, *, user_id: str, original_file: dict)
 
 
 def update_metadata(
-    document_id: str, *, user_id: str, conversation_id: str | None = None, session=None, **changes: object
+    document_id: str, *, user_id: str, tenant_id: str, conversation_id: str | None = None,
+    session=None, **changes: object
 ) -> bool:
     changes["updated_at"] = datetime.now(timezone.utc)
     if changes["metadata_status"] == MetadataStatus.PROCESSING:
@@ -83,7 +95,8 @@ def update_metadata(
         current_status = MetadataStatus.PROCESSING
     try:
         result = _collection().update_one(
-            {"document_id": document_id, "user_id": user_id, "conversation_id": conversation_id,
+            {"document_id": document_id, "user_id": user_id, **read_scope(user_id, tenant_id),
+             "conversation_id": conversation_id,
              "metadata_status": current_status},
             {"$set": changes}, session=session,
         )

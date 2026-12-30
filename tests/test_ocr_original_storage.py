@@ -113,7 +113,7 @@ def test_pdf_round_trip(enabled, pipeline, monkeypatch, mock_mongo, tmp_path, fi
             assert record["original_file"]["uploaded_at"] is not None
             assert record["ocr_data"] == response.json()["ocr_data"]
             assert mock_mongo.Igwa.messages.count_documents({"references.ocr_document_id": document_id}) == 2
-            assert not storage.update_original_file(document_id, user_id=OTHER_USER_ID,
+            assert not storage.update_original_file(document_id, user_id=OTHER_USER_ID, tenant_id="br",
                                                     original_file={"upload_status": "failed"})
             assert (await client.get(f"/python/ocr/{document_id}", headers=bearer(OTHER_USER_ID))).status_code == 404
             owned = await client.get(f"/python/ocr/{document_id}", headers=bearer())
@@ -230,7 +230,7 @@ def test_concurrent_upload_bounds(enabled, pipeline, monkeypatch, ocr_collection
             assert len(manager.tasks) == len(active) == 2
             assert manager.retained_bytes == 2 * len(payload)
             first = responses[0].json()["document_id"]
-            assert manager.offer(enabled, first, USER_ID, "fir.pdf", payload) == (None, None)
+            assert manager.offer(enabled, first, USER_ID, "br", "fir.pdf", payload) == (None, None)
             assert ocr_collection.find_one({"document_id": rejected.json()["document_id"]})["original_file"][
                 "last_error"] == "UploadCapacity"
             assert {key.split("/")[1] for key in active} == {USER_ID, OTHER_USER_ID}
@@ -248,7 +248,7 @@ def test_terminal_mongo_retry_preserves_fields(enabled, pipeline, monkeypatch, o
     async def put(self, key, payload):
         return blob_url(key)
 
-    def flaky(document_id, *, user_id, original_file):
+    def flaky(document_id, *, user_id, tenant_id, original_file):
         nonlocal terminal_attempts
         if original_file["upload_status"] == "completed":
             terminal_attempts += 1
@@ -256,7 +256,7 @@ def test_terminal_mongo_retry_preserves_fields(enabled, pipeline, monkeypatch, o
                 ocr_collection.update_one({"document_id": document_id},
                                           {"$set": {"original_file.extra": True}})
                 raise ServerSelectionTimeoutError("private Mongo connection details")
-        return update(document_id, user_id=user_id, original_file=original_file)
+        return update(document_id, user_id=user_id, tenant_id=tenant_id, original_file=original_file)
 
     monkeypatch.setattr(uploads.PublicBlob, "put", put)
     monkeypatch.setattr(storage, "update_original_file", flaky)
@@ -270,7 +270,7 @@ def test_terminal_mongo_retry_preserves_fields(enabled, pipeline, monkeypatch, o
             assert document["original_file"]["extra"]
             assert document["original_file"]["upload_status"] == "completed"
             assert terminal_attempts == 2
-            assert not update(document["document_id"], user_id=USER_ID, original_file={"upload_status": "uploading"})
+            assert not update(document["document_id"], user_id=USER_ID, tenant_id="br", original_file={"upload_status": "uploading"})
 
     asyncio.run(exercise())
 

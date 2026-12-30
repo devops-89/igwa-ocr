@@ -182,7 +182,9 @@ dedicated to access tokens and refresh tokens use a different key. Copy `DIARY_J
 `DIARY_JWT_AUDIENCE` and `DIARY_JWT_REQUIRED_CLAIMS` if configured. The MongoDB account also
 needs read access to `Igwa.users`. OCR checks that the account is active and undeleted and that
 its token version matches when the configured claim is present (`JWT_TOKEN_VERSION_CLAIM`,
-default `tokenVersion`).
+default `tokenVersion`). Tenant authentication requires matching `state` and canonical lowercase
+`stateIsoCode` claims (`bihar`/`br` or `uttar pradesh`/`up`) and matching trusted values on the
+active `Igwa.users` record. OCR does not accept a client supplied tenant.
 
 An `Authorization: Bearer <accessToken>` header takes priority. If the header is absent, OCR
 checks the `accessToken` cookie. Cookie-authenticated uploads require both the `csrf-token`
@@ -207,7 +209,9 @@ record, an unowned record, or a missing record all return `404`.
 
 ## OCR conversation history
 
-OCR uses the shared `Igwa.conversations` and `Igwa.messages` collections. Configure the same
+OCR uses the shared `Igwa.conversations` and `Igwa.messages` collections. New OCR documents,
+conversations and messages carry the authenticated `tenantId` alongside `user_id`. OCR lookups
+require both fields. Configure the same
 MongoDB deployment as Chatbot and Case Diary with `MONGODB_DB_NAME=Igwa` and
 `CHAT_HISTORY_ENABLED=true`. Upload persistence requires a MongoDB replica set or sharded
 deployment that supports transactions. The database account needs reads on `users`, `cases`,

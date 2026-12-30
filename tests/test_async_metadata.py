@@ -83,17 +83,17 @@ def test_upload_returns_before_metadata_runs(env):
 
     async def scenario():
         tasks = BackgroundTasks()
-        resp = await service.process_upload(FILE, tasks, user_id=USER_ID)
+        resp = await service.process_upload(FILE, tasks, user_id=USER_ID, tenant_id="br")
         assert resp.job_id == resp.document_id
         assert resp.metadata is None and resp.metadata_status == MetadataStatus.PENDING
         assert calls == dict(g_meta=0, q_meta=0)  # no provider touched yet
         assert len(tasks.tasks) == 1  # scheduled exactly once
-        assert service.get_metadata_status(resp.job_id, user_id=USER_ID).metadata_status == MetadataStatus.PENDING
+        assert service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br").metadata_status == MetadataStatus.PENDING
         await tasks()
         return resp.job_id
 
     job = asyncio.run(scenario())
-    out = service.get_metadata_status(job, user_id=USER_ID)
+    out = service.get_metadata_status(job, user_id=USER_ID, tenant_id="br")
     assert out.metadata_status == MetadataStatus.COMPLETED and out.metadata == M
     assert out.metadata_provider == "gem" and calls == dict(g_meta=1, q_meta=0)
 
@@ -109,7 +109,7 @@ def test_status_is_processing_while_running(env, ocr_collection):
 
     async def scenario():
         tasks = BackgroundTasks()
-        await service.process_upload(FILE, tasks, user_id=USER_ID)
+        await service.process_upload(FILE, tasks, user_id=USER_ID, tenant_id="br")
         await tasks()
 
     asyncio.run(scenario())
@@ -119,7 +119,7 @@ def test_status_is_processing_while_running(env, ocr_collection):
 def test_empty_text_skips_and_schedules_nothing(env):
     calls = env(ocr=EMPTY)
     tasks = BackgroundTasks()
-    resp = asyncio.run(service.process_upload(FILE, tasks, user_id=USER_ID))
+    resp = asyncio.run(service.process_upload(FILE, tasks, user_id=USER_ID, tenant_id="br"))
     assert resp.metadata_status == MetadataStatus.SKIPPED
     assert tasks.tasks == [] and calls == dict(g_meta=0, q_meta=0)
 
@@ -128,7 +128,7 @@ def test_ocr_failure_schedules_nothing(env, ocr_collection):
     calls = env(g_ocr_fails=True, q_ocr_fails=True)
     tasks = BackgroundTasks()
     with pytest.raises(HTTPException) as e:
-        asyncio.run(service.process_upload(FILE, tasks, user_id=USER_ID))
+        asyncio.run(service.process_upload(FILE, tasks, user_id=USER_ID, tenant_id="br"))
     assert e.value.status_code == 502 and tasks.tasks == [] and calls == dict(g_meta=0, q_meta=0)
     assert ocr_collection.count_documents({}) == 0
 
@@ -136,34 +136,34 @@ def test_ocr_failure_schedules_nothing(env, ocr_collection):
 def test_groq_fallback_records_provider(env):
     calls = env(g_meta=None)
     job = _run_one()
-    out = service.get_metadata_status(job, user_id=USER_ID)
+    out = service.get_metadata_status(job, user_id=USER_ID, tenant_id="br")
     assert out.metadata_status == MetadataStatus.COMPLETED and out.metadata_provider == "grq"
     assert calls == dict(g_meta=1, q_meta=1)  # no duplicate extraction
 
 
 def test_both_fail_is_terminal_failed_with_safe_error(env):
     env(g_meta=None, q_meta=None)
-    out = service.get_metadata_status(_run_one(), user_id=USER_ID)
+    out = service.get_metadata_status(_run_one(), user_id=USER_ID, tenant_id="br")
     assert out.metadata_status == MetadataStatus.FAILED and out.metadata is None
     assert out.metadata_error == "Metadata extraction could not be completed."
-    assert service.get_ocr_result(out.job_id, user_id=USER_ID).ocr_data.full_text == "FIR 1/2026"  # OCR kept
+    assert service.get_ocr_result(out.job_id, user_id=USER_ID, tenant_id="br").ocr_data.full_text == "FIR 1/2026"  # OCR kept
 
 
 def test_gemini_timeout_falls_back_to_groq(env):
     env(g_meta="hang")
-    out = service.get_metadata_status(_run_one(), user_id=USER_ID)
+    out = service.get_metadata_status(_run_one(), user_id=USER_ID, tenant_id="br")
     assert out.metadata_status == MetadataStatus.COMPLETED and out.metadata_provider == "grq"
 
 
 def test_both_timeout_fails_not_stuck(env):
     env(g_meta="hang", q_meta="hang")
-    out = service.get_metadata_status(_run_one(), user_id=USER_ID)
+    out = service.get_metadata_status(_run_one(), user_id=USER_ID, tenant_id="br")
     assert out.metadata_status == MetadataStatus.FAILED
 
 
 def test_unexpected_exception_does_not_leave_job_processing(env):
     env(g_meta=RuntimeError("boom secret"))
-    out = service.get_metadata_status(_run_one(), user_id=USER_ID)
+    out = service.get_metadata_status(_run_one(), user_id=USER_ID, tenant_id="br")
     assert out.metadata_status == MetadataStatus.FAILED
     assert "boom" not in (out.metadata_error or "")
 
@@ -173,22 +173,22 @@ def test_concurrent_jobs_are_isolated(env):
 
     async def scenario():
         tasks = BackgroundTasks()
-        a, b = await asyncio.gather(service.process_upload(FILE, tasks, user_id=USER_ID), service.process_upload(FILE, tasks, user_id=USER_ID))
+        a, b = await asyncio.gather(service.process_upload(FILE, tasks, user_id=USER_ID, tenant_id="br"), service.process_upload(FILE, tasks, user_id=USER_ID, tenant_id="br"))
         assert a.job_id != b.job_id and len(tasks.tasks) == 2
-        assert service.get_ocr_result(a.job_id, user_id=USER_ID).metadata_status == MetadataStatus.PENDING
-        assert service.get_ocr_result(b.job_id, user_id=USER_ID).metadata_status == MetadataStatus.PENDING
+        assert service.get_ocr_result(a.job_id, user_id=USER_ID, tenant_id="br").metadata_status == MetadataStatus.PENDING
+        assert service.get_ocr_result(b.job_id, user_id=USER_ID, tenant_id="br").metadata_status == MetadataStatus.PENDING
         await tasks()
         return a.job_id, b.job_id
 
     a, b = asyncio.run(scenario())
-    assert service.get_ocr_result(a, user_id=USER_ID).metadata_status == MetadataStatus.COMPLETED
-    assert service.get_ocr_result(b, user_id=USER_ID).metadata_status == MetadataStatus.COMPLETED
+    assert service.get_ocr_result(a, user_id=USER_ID, tenant_id="br").metadata_status == MetadataStatus.COMPLETED
+    assert service.get_ocr_result(b, user_id=USER_ID, tenant_id="br").metadata_status == MetadataStatus.COMPLETED
 
 
 def _run_one() -> str:
     async def scenario():
         tasks = BackgroundTasks()
-        resp = await service.process_upload(FILE, tasks, user_id=USER_ID)
+        resp = await service.process_upload(FILE, tasks, user_id=USER_ID, tenant_id="br")
         await tasks()
         return resp.job_id
 

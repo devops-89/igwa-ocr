@@ -68,9 +68,9 @@ def upload():
     tasks = BackgroundTasks()
 
     async def go():
-        resp = await service.process_upload(f, tasks, user_id=USER_ID)
+        resp = await service.process_upload(f, tasks, user_id=USER_ID, tenant_id="br")
         await tasks()
-        return service.get_ocr_result(resp.document_id, user_id=USER_ID)
+        return service.get_ocr_result(resp.document_id, user_id=USER_ID, tenant_id="br")
 
     return asyncio.run(go())
 
@@ -170,5 +170,5 @@ def test_groq_api_error_safe(monkeypatch):
 def test_get_uses_store_without_provider_calls(env):
     c = env(q_meta=M); r = upload()
     before = dict(c)
-    got = service.get_ocr_result(r.document_id, user_id=USER_ID)
+    got = service.get_ocr_result(r.document_id, user_id=USER_ID, tenant_id="br")
     assert got.metadata == M and got.metadata_model == "grq" and dict(c) == before

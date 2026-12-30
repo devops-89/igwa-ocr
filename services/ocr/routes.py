@@ -1,6 +1,6 @@
 from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Request, UploadFile
 from services.ocr import service
-from services.ocr.auth import AuthenticatedRoute, AuthenticatedUser
+from services.ocr.auth import AuthenticatedRoute, AuthenticatedTenant, AuthenticatedUser
 from services.ocr.schemas import (
     ErrorResponse,
     MetadataStatusResponse,
@@ -47,6 +47,7 @@ async def upload_document(
     request: Request,
     background_tasks: BackgroundTasks,
     user_id: AuthenticatedUser,
+    tenant_id: AuthenticatedTenant,
     file: list[UploadFile] = File(
         ...,
         description="One PDF, or one or more images",
@@ -65,7 +66,7 @@ async def upload_document(
     if conversation_id is None and "conversation_id" in form:
         conversation_id = ""
     return await service.process_upload(
-        file, background_tasks, user_id=user_id, conversation_id=conversation_id,
+        file, background_tasks, user_id=user_id, tenant_id=tenant_id, conversation_id=conversation_id,
         original_uploads=getattr(request.app.state, "original_uploads", None),
     )
 
@@ -78,8 +79,8 @@ async def upload_document(
         503: {"model": ErrorResponse, "description": "OCR storage or authentication unavailable"},
     },
 )
-def get_metadata(job_id: str, user_id: AuthenticatedUser) -> MetadataStatusResponse:
-    return service.get_metadata_status(job_id, user_id=user_id)
+def get_metadata(job_id: str, user_id: AuthenticatedUser, tenant_id: AuthenticatedTenant) -> MetadataStatusResponse:
+    return service.get_metadata_status(job_id, user_id=user_id, tenant_id=tenant_id)
 
 @router.get(
     "/{document_id}",
@@ -90,5 +91,5 @@ def get_metadata(job_id: str, user_id: AuthenticatedUser) -> MetadataStatusRespo
         503: {"model": ErrorResponse, "description": "OCR storage or authentication unavailable"},
     },
 )
-def get_document(document_id: str, user_id: AuthenticatedUser) -> OCRResultResponse:
-    return service.get_ocr_result(document_id, user_id=user_id)
+def get_document(document_id: str, user_id: AuthenticatedUser, tenant_id: AuthenticatedTenant) -> OCRResultResponse:
+    return service.get_ocr_result(document_id, user_id=user_id, tenant_id=tenant_id)

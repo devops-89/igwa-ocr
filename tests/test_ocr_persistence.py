@@ -65,9 +65,9 @@ def test_upload_and_background_persist_complete_response(
     assert stored["message"] == body["message"]
 
     with pytest.raises(DuplicateKeyError):
-        storage.insert(OCRUploadResponse(**body), stored["created_at"], stored["updated_at"], user_id=USER_ID)
+        storage.insert(OCRUploadResponse(**body), stored["created_at"], stored["updated_at"], user_id=USER_ID, tenant_id="br")
     asyncio.run(service.process_metadata_background(
-        body["job_id"], TEXT, user_id=USER_ID, conversation_id=body["conversation_id"],
+        body["job_id"], TEXT, user_id=USER_ID, tenant_id="br", conversation_id=body["conversation_id"],
     ))
     assert ocr_collection.count_documents({}) == 1
     assert ocr_collection.find_one({"_id": stored["_id"]}) == stored

@@ -75,7 +75,7 @@ def setup(monkeypatch):
 def upload():
     async def go():
         tasks = BackgroundTasks()
-        resp = await service.process_upload(FakeFile(), tasks, user_id=USER_ID)
+        resp = await service.process_upload(FakeFile(), tasks, user_id=USER_ID, tenant_id="br")
         return resp, tasks
 
     return asyncio.run(go())
@@ -95,7 +95,7 @@ def test_one_request_returns_ocr_and_metadata_immediately(setup):
 def test_metadata_is_stored_and_status_endpoint_returns_it(setup):
     setup({"pages": PAGES, "metadata": META})
     resp, _ = upload()
-    out = service.get_metadata_status(resp.job_id, user_id=USER_ID)
+    out = service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br")
     assert out.metadata_status == MetadataStatus.COMPLETED and out.metadata.district == "जमुई"
     assert out.metadata_provider == "gem"
 
@@ -115,7 +115,7 @@ def test_invalid_metadata_falls_back_to_background_extraction(setup):
     assert resp.metadata is None and resp.metadata_status == MetadataStatus.PENDING and len(tasks.tasks) == 1
     asyncio.run(tasks())
     assert g.requests == [GeminiOCRResult, OCRMetadata]  # the dedicated request only ran as a fallback
-    assert service.get_metadata_status(resp.job_id, user_id=USER_ID).metadata_status == MetadataStatus.COMPLETED
+    assert service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br").metadata_status == MetadataStatus.COMPLETED
 
 
 def test_missing_or_empty_metadata_falls_back(setup):

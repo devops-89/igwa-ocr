@@ -41,7 +41,7 @@ def stored_document(user_id=USER_ID, document_id="sample", *, job_id=None):
         status=OCRStatus.COMPLETED, ocr_model="test", metadata_status=MetadataStatus.PENDING,
         created_at=now, updated_at=now,
     )
-    storage.prepare_collection().insert_one({"user_id": user_id, **record.model_dump()})
+    storage.prepare_collection().insert_one({"user_id": user_id, "tenantId": "br", **record.model_dump()})
 
 
 def upload(client, headers, *, params=None):
@@ -142,6 +142,46 @@ def test_upload_csrf(case, expected, pipeline, monkeypatch, ocr_collection):
         assert saved["metadata"]["fir_number"] == "123"
 
 
+def test_up_tenant_authentication_and_persistence(pipeline, mock_mongo, ocr_collection):
+    user_id = "000000000000000000000003"
+    mock_mongo.Igwa.users.insert_one({
+        "_id": ObjectId(user_id), "status": "ACTIVE", "deletedAt": None, "tokenVersion": 1,
+        "state": "uttar pradesh", "stateIsoCode": "up", "tenantId": "up",
+    })
+    headers = {"Authorization": f"Bearer {token(user_id, state='uttar pradesh', stateIsoCode='up')}"}
+    with TestClient(main.app) as client:
+        response = upload(client, headers)
+        assert response.status_code == 200
+        body = response.json()
+        stored = ocr_collection.find_one({"document_id": body["document_id"]})
+        conversation = mock_mongo.Igwa.conversations.find_one({"_id": ObjectId(body["conversation_id"])})
+        messages = list(mock_mongo.Igwa.messages.find({"conversation_id": ObjectId(body["conversation_id"])}))
+        assert stored["user_id"] == user_id and stored["tenantId"] == "up"
+        assert conversation["user_id"] == user_id and conversation["tenantId"] == "up"
+        assert len(messages) == 2 and all(message["tenantId"] == "up" for message in messages)
+        assert client.get(f"/python/ocr/{body['document_id']}", headers=headers).status_code == 200
+
+        # Even the same authenticated user cannot cross the tenant boundary in storage.
+        stored["tenantId"] = "br"
+        ocr_collection.replace_one({"document_id": body["document_id"]}, stored)
+        assert client.get(f"/python/ocr/{body['document_id']}", headers=headers).status_code == 404
+
+
+@pytest.mark.parametrize("claims", [
+    {"state": None, "stateIsoCode": None},
+    {"state": "uttar pradesh", "stateIsoCode": "br"},
+    {"state": "bihar", "stateIsoCode": "xx"},
+    {"state": "bihar", "stateIsoCode": "BR"},
+    {"state": "uttar pradesh", "stateIsoCode": "up"},
+])
+def test_tenant_claims_must_match_account(claims, pipeline):
+    auth = token(**claims)
+    with TestClient(main.app) as client:
+        response = client.get(DOCUMENT, headers={"Authorization": f"Bearer {auth}"})
+    assert response.status_code == 401
+    pipeline[0].assert_not_called()
+
+
 @pytest.mark.parametrize("failed_metadata", [False, True])
 def test_ownership_survives_background_and_app_recreation(failed_metadata, monkeypatch, pipeline, ocr_collection):
     if failed_metadata:
@@ -182,7 +222,7 @@ def test_ownership_survives_background_and_app_recreation(failed_metadata, monke
 
 def test_background_cannot_claim_another_users_pending_record(pipeline, ocr_collection):
     stored_document()
-    asyncio.run(service.process_metadata_background("sample", TEXT, user_id=OTHER_USER_ID))
+    asyncio.run(service.process_metadata_background("sample", TEXT, user_id=OTHER_USER_ID, tenant_id="br"))
     pipeline[1].assert_not_called()
     assert ocr_collection.find_one({"document_id": "sample"})["metadata_status"] == "pending"
 

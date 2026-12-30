@@ -21,7 +21,8 @@ from ocr_test_auth import JWT_SECRET, OTHER_USER_ID, USER_ID
 def mock_mongo(monkeypatch):
     client = mongomock.MongoClient(tz_aware=True)
     client.Igwa.users.insert_many([
-        {"_id": ObjectId(user_id), "status": "ACTIVE", "deletedAt": None, "tokenVersion": 1}
+        {"_id": ObjectId(user_id), "status": "ACTIVE", "deletedAt": None, "tokenVersion": 1,
+         "state": "bihar", "stateIsoCode": "br", "tenantId": "br"}
         for user_id in (USER_ID, OTHER_USER_ID)
     ])
     monkeypatch.setattr(database, "_client", client)

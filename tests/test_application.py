@@ -227,7 +227,7 @@ def env(monkeypatch):
 def upload():
     async def go():
         tasks = BackgroundTasks()
-        resp = await service.process_upload(FakeFile(), tasks, user_id=USER_ID)
+        resp = await service.process_upload(FakeFile(), tasks, user_id=USER_ID, tenant_id="br")
         for t in tasks.tasks:
             await t()
         return resp
@@ -299,11 +299,11 @@ def test_groq_ocr_fallback_uses_the_background_metadata_request_with_page_marker
     assert resp.ocr_provider == "groq" and resp.metadata_status == MetadataStatus.PENDING
     assert resp.metadata is None  # unavailable until the background task finishes
     # (the task ran in upload(); read the stored final state)
-    status = service.get_metadata_status(resp.job_id, user_id=USER_ID)
+    status = service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br")
     assert status.metadata_status == MetadataStatus.COMPLETED and status.isFir is True
     assert status.metadata.application.text == APP_P4 + "\n\n" + APP_P5
     assert len(g.groq_sent) == 1 and "[[PAGE 4]]" in g.groq_sent[0]  # one metadata request, with page markers
-    assert service.get_ocr_result(resp.job_id, user_id=USER_ID).ocr_data.full_text == "\n\n".join(p["text"] for p in PAGES5)
+    assert service.get_ocr_result(resp.job_id, user_id=USER_ID, tenant_id="br").ocr_data.full_text == "\n\n".join(p["text"] for p in PAGES5)
 
 
 def test_background_gemini_metadata_request_carries_markers_and_location(env):
@@ -311,7 +311,7 @@ def test_background_gemini_metadata_request_carries_markers_and_location(env):
             text_only=meta("APPLICATION", {"found": True, "start_page": 1, "end_page": 2}),
             groq_pages=None)
     resp = upload()
-    status = service.get_metadata_status(resp.job_id, user_id=USER_ID)
+    status = service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br")
     assert status.isFir is False and status.metadata.application.text == FIR_P1 + "\n\n" + FIR_P2
     meta_requests = [c for s, c in g.requests if s is OCRMetadata]
     assert len(meta_requests) == 1 and "[[PAGE 1]]" in meta_requests[0]
@@ -320,7 +320,7 @@ def test_background_gemini_metadata_request_carries_markers_and_location(env):
 def test_failed_background_metadata_leaves_application_unavailable(env):
     env(combined=RuntimeError("down"), groq_meta=RuntimeError("down too"))
     resp = upload()
-    status = service.get_metadata_status(resp.job_id, user_id=USER_ID)
+    status = service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br")
     assert status.metadata_status == MetadataStatus.FAILED and status.metadata is None and status.isFir is False
 
 
@@ -434,7 +434,7 @@ def test_model_sent_invalid_enums_do_not_break_the_response(env):
 def test_groq_fallback_returns_the_same_case_fields_and_fir_document(env):
     env(combined=RuntimeError("down"), groq_meta={**meta("FIR"), **CASE})
     resp = upload()
-    status = service.get_metadata_status(resp.job_id, user_id=USER_ID)
+    status = service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br")
     assert status.metadata.case_type is CaseType.CYBER_CRIME and status.metadata.incident_date == "2026-11-17"
     assert status.metadata.fir_document == resp.job_id and status.isFir is True
 
@@ -457,11 +457,11 @@ def test_summary_is_returned_by_the_upload_and_both_get_views(env):
                   "application_location": {"found": False}})
     resp = upload()
     assert resp.metadata.application_summary == SUMMARY
-    assert service.get_ocr_result(resp.document_id, user_id=USER_ID).metadata.application_summary == SUMMARY
-    assert service.get_metadata_status(resp.job_id, user_id=USER_ID).metadata.application_summary == SUMMARY
+    assert service.get_ocr_result(resp.document_id, user_id=USER_ID, tenant_id="br").metadata.application_summary == SUMMARY
+    assert service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br").metadata.application_summary == SUMMARY
 
 
 def test_summary_comes_from_the_background_request_after_groq_ocr(env):
     env(combined=RuntimeError("down"), groq_meta={**meta("APPLICATION"), "application_summary": SUMMARY})
     resp = upload()
-    assert service.get_metadata_status(resp.job_id, user_id=USER_ID).metadata.application_summary == SUMMARY
+    assert service.get_metadata_status(resp.job_id, user_id=USER_ID, tenant_id="br").metadata.application_summary == SUMMARY

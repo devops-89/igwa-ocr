@@ -9,6 +9,7 @@ from urllib.parse import unquote, urlsplit
 
 import jwt
 from bson import ObjectId
+from services.ocr import legacy_bihar
 from fastapi import Depends, HTTPException, Request
 from fastapi.routing import APIRoute
 from fastapi.security import APIKeyCookie, HTTPBearer
@@ -19,6 +20,7 @@ from config.database import get_mongo_client
 from config.settings import get_auth_settings
 
 logger = logging.getLogger(__name__)
+_TENANT_STATES = {"br": "bihar", "up": "uttar pradesh"}
 _BEARER = re.compile(r"Bearer +([^\s,]+)", re.IGNORECASE | re.ASCII)
 _JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", re.ASCII)
 _BAD_PERCENT_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
@@ -102,11 +104,30 @@ def _decode(token: str) -> dict:
     return claims
 
 
-def _check_user(claims: dict) -> str:
+def _resolve_tenant(claims: dict, user: dict) -> str:
+    """Resolve the canonical tenant from mutually consistent token and account claims."""
+    code = claims.get("stateIsoCode")
+    state = claims.get("state")
+    if (not isinstance(code, str) or code != code.strip().lower()
+            or code not in _TENANT_STATES or not isinstance(state, str)
+            or state.strip().lower() != _TENANT_STATES[code]):
+        raise _unauthorized()
+    trusted_code = user.get("tenantId", user.get("stateIsoCode"))
+    trusted_state = user.get("state")
+    if (not isinstance(trusted_code, str) or trusted_code != trusted_code.strip().lower()
+            or trusted_code not in _TENANT_STATES or trusted_code != code
+            or ("stateIsoCode" in user and user["stateIsoCode"] != trusted_code)
+            or (trusted_state is not None and (not isinstance(trusted_state, str)
+                or trusted_state.strip().lower() != _TENANT_STATES[trusted_code]))):
+        raise _unauthorized()
+    return code
+
+
+def _check_user(claims: dict, request=None) -> tuple[str, str]:
     user_id = ObjectId(claims["sub"])
     try:
         user = get_mongo_client()["Igwa"]["users"].find_one(
-            {"_id": user_id}, {"status": 1, "deletedAt": 1, "tokenVersion": 1}
+            {"_id": user_id}, legacy_bihar.ACCOUNT_FIELDS
         )
     except PyMongoError as exc:
         logger.error("OCR authentication user lookup failed: %s", type(exc).__name__)
@@ -118,7 +139,15 @@ def _check_user(claims: dict) -> str:
         type(claims[version_claim]) is not int or claims[version_claim] != user.get("tokenVersion")
     ):
         raise _unauthorized()
-    return str(user_id)
+    if legacy_bihar.legacy_account(claims, user, version_claim):
+        if request is not None:
+            request.state.legacy = True
+        return str(user_id), "br"
+    code = _resolve_tenant(claims, user)
+    if claims.get("tenantId", code) != code or any(
+            item.get("isoCode", code) != code for item in (claims, user)):
+        raise _unauthorized()
+    return str(user_id), code
 
 
 def _validate_csrf(request: Request, *, cookie_auth: bool, user_id: str) -> None:
@@ -157,11 +186,11 @@ def _validate_csrf(request: Request, *, cookie_auth: bool, user_id: str) -> None
             raise error
 
 
-def _authenticate(request: Request) -> str:
+def _authenticate(request: Request) -> tuple[str, str]:
     token, cookie_auth = _extract_token(request)
-    user_id = _check_user(_decode(token))
+    user_id, tenant_id = _check_user(_decode(token), request)
     _validate_csrf(request, cookie_auth=cookie_auth, user_id=user_id)
-    return user_id
+    return user_id, tenant_id
 
 
 class AuthenticatedRoute(APIRoute):
@@ -172,8 +201,15 @@ class AuthenticatedRoute(APIRoute):
 
         async def authenticated(request: Request):
             try:
-                request.state.ocr_user_id = await run_in_threadpool(_authenticate, request)
-                response = await handler(request)
+                request.state.ocr_user_id, request.state.ocr_tenant_id = await run_in_threadpool(
+                    _authenticate, request
+                )
+                uid = request.state.ocr_user_id if getattr(request.state, "legacy", False) else None
+                binding = legacy_bihar.legacy_user.set(uid)
+                try:
+                    response = await handler(request)
+                finally:
+                    legacy_bihar.legacy_user.reset(binding)
             except HTTPException as exc:
                 exc.headers = {**(exc.headers or {}), "Cache-Control": "private, no-store"}
                 raise
@@ -192,3 +228,10 @@ def _authenticated_user(request: Request, _bearer=Depends(_bearer_doc), _cookie=
 
 
 AuthenticatedUser = Annotated[str, Depends(_authenticated_user)]
+
+
+def _authenticated_tenant(request: Request) -> str:
+    return request.state.ocr_tenant_id
+
+
+AuthenticatedTenant = Annotated[str, Depends(_authenticated_tenant)]

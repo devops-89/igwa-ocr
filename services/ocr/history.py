@@ -12,6 +12,7 @@ from pymongo.write_concern import WriteConcern
 from config.database import get_mongo_client
 from config.settings import get_settings
 from services.ocr import storage
+from services.ocr.legacy_bihar import read_scope
 from services.ocr.schemas import MetadataStatus, OCRMetadata, OCRUploadResponse
 
 _DEFAULT_TITLE = "New Conversation"
@@ -32,15 +33,15 @@ def _now():
     return datetime.now(timezone.utc)
 
 
-def _authorized_case(user_id, case_id, session):
+def _authorized_case(user_id, tenant_id, case_id, session):
     if not isinstance(case_id, str) or not ObjectId.is_valid(case_id):
         return None
     identities = [user_id, ObjectId(user_id)]
     access = [{"createdById": {"$in": identities}}]
     if user_id != _UNASSIGNED_USER:
-        access.append({"createdById": None, "assignedToId": {"$in": identities}})
+        access.append({"createdById": None, "assignedToId": {"$in": identities}, "assignedById": {"$nin": identities}})
     return _db().cases.find_one(
-        {"_id": ObjectId(case_id), "deletedAt": None, "$or": access},
+        {"_id": ObjectId(case_id), **read_scope(user_id, tenant_id), "deletedAt": None, "$or": access},
         {"firNumber": 1, "policeStation": 1, "district": 1}, session=session,
     )
 
@@ -48,6 +49,7 @@ def _authorized_case(user_id, case_id, session):
 @dataclass(frozen=True)
 class Conversation:
     user_id: str
+    tenant_id: str
     oid: ObjectId
     new: bool = False
     case_id: str | None = None
@@ -58,7 +60,7 @@ class Conversation:
 
     @property
     def scope(self) -> dict:
-        return {"_id": self.oid, "user_id": self.user_id, "is_deleted": False}
+        return {"_id": self.oid, "user_id": self.user_id, **read_scope(self.user_id, self.tenant_id), "is_deleted": False}
 
     def owned(self, session=None) -> dict:
         doc = _db().conversations.find_one(self.scope, session=session)
@@ -72,7 +74,7 @@ class Conversation:
         case_id = doc.get("case_id")
         case = None
         if case_id is not None:
-            case = _authorized_case(self.user_id, case_id, session)
+            case = _authorized_case(self.user_id, self.tenant_id, case_id, session)
             if case is None:
                 raise HTTPException(404, "Conversation not found.")
         evidence_id = doc.get("document_id")
@@ -83,7 +85,7 @@ class Conversation:
             if ObjectId.is_valid(evidence_id):
                 identities.append({"_id": ObjectId(evidence_id)})
             matches = _db().evidences.find(
-                {"caseId": str(case["_id"]), "deletedAt": None, "$or": identities},
+                {"caseId": str(case["_id"]), **read_scope(self.user_id, self.tenant_id), "deletedAt": None, "$or": identities},
                 {"_id": 1}, session=session,
             ).limit(2)
             if len(list(matches)) != 1:
@@ -99,7 +101,8 @@ class Conversation:
 
     def create(self, now, session) -> None:
         _db().conversations.insert_one({
-            **self.scope, "conversation_id": self.id,
+            "_id": self.oid, "user_id": self.user_id, "tenantId": self.tenant_id,
+            "is_deleted": False, "conversation_id": self.id,
             "title": _DEFAULT_TITLE, "title_source": "auto",
             "summary": None, "summary_upto_sequence": 0, "case_context": None,
             "case_id": None, "document_id": None, "message_count": 0, "next_sequence": 1,
@@ -107,7 +110,7 @@ class Conversation:
         }, session=session)
 
 
-def resolve(user_id: str, value: str | None) -> Conversation:
+def resolve(user_id: str, tenant_id: str, value: str | None) -> Conversation:
     if value is not None and not ObjectId.is_valid(value):
         raise HTTPException(404, "Conversation not found.")
     settings = get_settings()
@@ -116,11 +119,11 @@ def resolve(user_id: str, value: str | None) -> Conversation:
     if value is None:
         # Reserve the identity now. Insert the conversation with its first OCR
         # result so a failed provider or write cannot leave empty history behind.
-        return Conversation(user_id, ObjectId(), new=True)
-    history = Conversation(user_id, ObjectId(value))
+        return Conversation(user_id, tenant_id, ObjectId(), new=True)
+    history = Conversation(user_id, tenant_id, ObjectId(value))
     doc = history.owned()
     history.compatible_case(doc)
-    return Conversation(user_id, history.oid, case_id=doc.get("case_id"))
+    return Conversation(user_id, tenant_id, history.oid, case_id=doc.get("case_id"))
 
 
 def _auto_title(db, history, fir_number, session):
@@ -178,7 +181,8 @@ def persist_upload(
                 _check_fir(case, response.metadata)
 
         storage.insert(
-            response, created_at, updated_at, user_id=history.user_id, session=session, original_file=original_file,
+            response, created_at, updated_at, user_id=history.user_id, tenant_id=history.tenant_id,
+            session=session, original_file=original_file,
         )
         before = db.conversations.find_one_and_update(
             {**history.scope, "case_id": history.case_id, "document_id": None},
@@ -188,7 +192,8 @@ def persist_upload(
             raise HTTPException(409, "Conversation associations changed. Retry the request.")
         sequence = before["next_sequence"]
         common = {
-            "conversation_id": history.oid, "user_id": history.user_id, "source": "ocr",
+            "conversation_id": history.oid, "user_id": history.user_id,
+            "tenantId": history.tenant_id, "source": "ocr",
             "status": "completed", "request_id": f"ocr/{response.document_id}",
             "metadata": {}, "created_at": now, "updated_at": now,
         }
@@ -203,7 +208,8 @@ def persist_upload(
              "references": {**reference, "job_id": response.job_id}},
         ], session=session)
         count = db.messages.count_documents(
-            {"conversation_id": history.oid, "user_id": history.user_id, "status": "completed"},
+            {"conversation_id": history.oid, "user_id": history.user_id, **read_scope(history.user_id, history.tenant_id),
+             "status": "completed"},
             session=session,
         )
         activity = {"$max": {"message_count": count, "updated_at": now}}
@@ -218,16 +224,17 @@ def persist_upload(
     _transaction(write)
 
 
-def finish_metadata(document_id: str, *, user_id: str, conversation_id: str | None, **changes) -> None:
+def finish_metadata(document_id: str, *, user_id: str, tenant_id: str, conversation_id: str | None, **changes) -> None:
     if conversation_id is None:
-        storage.update_metadata(document_id, user_id=user_id, **changes)
+        storage.update_metadata(document_id, user_id=user_id, tenant_id=tenant_id, **changes)
         return
-    history = Conversation(user_id, ObjectId(conversation_id))
+    history = Conversation(user_id, tenant_id, ObjectId(conversation_id))
     db = _db()
 
     def write(session):
         if not storage.update_metadata(
-            document_id, user_id=user_id, conversation_id=conversation_id, session=session, **changes,
+            document_id, user_id=user_id, tenant_id=tenant_id, conversation_id=conversation_id,
+            session=session, **changes,
         ):
             return
         try:
@@ -237,7 +244,7 @@ def finish_metadata(document_id: str, *, user_id: str, conversation_id: str | No
             return
         now = _now()
         message = db.messages.update_one(
-            {"conversation_id": history.oid, "user_id": user_id, "role": "assistant",
+            {"conversation_id": history.oid, "user_id": user_id, **read_scope(user_id, tenant_id), "role": "assistant",
              "source": "ocr", "type": "ocr_result", "request_id": f"ocr/{document_id}",
              "references.ocr_document_id": document_id, "references.job_id": document_id},
             {"$set": {"data.metadata_status": changes["metadata_status"].value, "updated_at": now}},

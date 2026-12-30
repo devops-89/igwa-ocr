@@ -59,9 +59,11 @@ class PublicBlob:
         return result["url"]
 
 
-def _publish(document_id, user_id, changes):
+def _publish(document_id, user_id, tenant_id, changes):
     with mongo_timeout(5):
-        return storage.update_original_file(document_id, user_id=user_id, original_file=changes)
+        return storage.update_original_file(
+            document_id, user_id=user_id, tenant_id=tenant_id, original_file=changes
+        )
 
 
 class OriginalUploads:
@@ -70,9 +72,9 @@ class OriginalUploads:
         self.retained_bytes = 0
         self.closing = False
 
-    def offer(self, settings, document_id, user_id, filename, payload):
+    def offer(self, settings, document_id, user_id, tenant_id, filename, payload):
         """Return initial storage metadata and a commit signal, without waiting for capacity."""
-        identity = (user_id, document_id)
+        identity = (user_id, tenant_id, document_id)
         if identity in self.tasks:
             return None, None
         size = len(payload)
@@ -101,7 +103,7 @@ class OriginalUploads:
                          identity[1], type(task.exception()).__name__)
 
     async def _run(self, settings, identity, payload, committed):
-        user_id, document_id = identity
+        user_id, tenant_id, document_id = identity
         key = f"ocr-documents/{user_id}/{document_id}/original.pdf"
         upload = asyncio.create_task(self._upload(settings, document_id, key, payload))
         del payload
@@ -109,7 +111,7 @@ class OriginalUploads:
             if not await asyncio.shield(committed):
                 return
             if not upload.done():
-                await self._publish(document_id, user_id, {"upload_status": "uploading"})
+                await self._publish(document_id, user_id, tenant_id, {"upload_status": "uploading"})
             result = await upload
         except asyncio.CancelledError:
             logger.warning("event=ocr_original_cancelled document_id=%s", document_id)
@@ -128,15 +130,15 @@ class OriginalUploads:
                 await upload
 
         for delay in (*RETRY_DELAYS, None):
-            if await self._publish(document_id, user_id, result):
+            if await self._publish(document_id, user_id, tenant_id, result):
                 return
             if delay is not None:
                 await asyncio.sleep(delay)
 
     @staticmethod
-    async def _publish(document_id, user_id, changes):
+    async def _publish(document_id, user_id, tenant_id, changes):
         try:
-            matched = await asyncio.to_thread(_publish, document_id, user_id, changes)
+            matched = await asyncio.to_thread(_publish, document_id, user_id, tenant_id, changes)
             if not matched:
                 logger.warning("event=ocr_original_document_missing document_id=%s", document_id)
             return True

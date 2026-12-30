@@ -450,10 +450,10 @@ def test_metadata_background_falls_back_to_groq_when_every_gemini_key_fails(monk
     ocr_collection.insert_one({
         "document_id": "j1", "job_id": "j1", "status": "completed", "filename": "a.pdf",
         "ocr_model": "x", "metadata_status": "pending", "created_at": now,
-        "updated_at": now, "user_id": USER_ID,
+        "updated_at": now, "user_id": USER_ID, "tenantId": "br",
     })
-    run(service.process_metadata_background("j1", "some ocr text", user_id=USER_ID))
-    out = service.get_metadata_status("j1", user_id=USER_ID)
+    run(service.process_metadata_background("j1", "some ocr text", user_id=USER_ID, tenant_id="br"))
+    out = service.get_metadata_status("j1", user_id=USER_ID, tenant_id="br")
     assert out.metadata_status == MetadataStatus.COMPLETED and out.metadata.fir_number == "FROM-GROQ"
     assert out.metadata_provider == "grq" and f.calls == [1, 2, 3, 4, 5]
 
