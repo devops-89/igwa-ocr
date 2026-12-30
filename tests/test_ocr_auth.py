@@ -142,13 +142,21 @@ def test_upload_csrf(case, expected, pipeline, monkeypatch, ocr_collection):
         assert saved["metadata"]["fir_number"] == "123"
 
 
-def test_up_tenant_authentication_and_persistence(pipeline, mock_mongo, ocr_collection):
+@pytest.mark.parametrize("state,code", [("Bihar", "br"), ("Uttar Pradesh", "up")])
+@pytest.mark.parametrize("jwt_upper,db_upper", [(False, False), (True, False), (False, True), (True, True)])
+def test_tenant_authentication_and_persistence(
+    state, code, jwt_upper, db_upper, pipeline, mock_mongo, ocr_collection,
+):
     user_id = "000000000000000000000003"
+    jwt_code = code.upper() if jwt_upper else code
+    db_code = code.upper() if db_upper else code
+    if jwt_upper and db_upper:
+        jwt_code, db_code = f" {jwt_code} ", f" {db_code} "
     mock_mongo.Igwa.users.insert_one({
         "_id": ObjectId(user_id), "status": "ACTIVE", "deletedAt": None, "tokenVersion": 1,
-        "state": "uttar pradesh", "stateIsoCode": "up", "tenantId": "up",
+        "state": state, "stateIsoCode": db_code, "tenantId": code,
     })
-    headers = {"Authorization": f"Bearer {token(user_id, state='uttar pradesh', stateIsoCode='up')}"}
+    headers = {"Authorization": f"Bearer {token(user_id, state=state, stateIsoCode=jwt_code)}"}
     with TestClient(main.app) as client:
         response = upload(client, headers)
         assert response.status_code == 200
@@ -156,22 +164,33 @@ def test_up_tenant_authentication_and_persistence(pipeline, mock_mongo, ocr_coll
         stored = ocr_collection.find_one({"document_id": body["document_id"]})
         conversation = mock_mongo.Igwa.conversations.find_one({"_id": ObjectId(body["conversation_id"])})
         messages = list(mock_mongo.Igwa.messages.find({"conversation_id": ObjectId(body["conversation_id"])}))
-        assert stored["user_id"] == user_id and stored["tenantId"] == "up"
-        assert conversation["user_id"] == user_id and conversation["tenantId"] == "up"
-        assert len(messages) == 2 and all(message["tenantId"] == "up" for message in messages)
+        assert stored["user_id"] == user_id and stored["tenantId"] == code
+        assert conversation["user_id"] == user_id and conversation["tenantId"] == code
+        assert len(messages) == 2 and all(message["tenantId"] == code for message in messages)
         assert client.get(f"/python/ocr/{body['document_id']}", headers=headers).status_code == 200
 
         # Even the same authenticated user cannot cross the tenant boundary in storage.
-        stored["tenantId"] = "br"
+        stored["tenantId"] = "br" if code == "up" else "up"
         ocr_collection.replace_one({"document_id": body["document_id"]}, stored)
         assert client.get(f"/python/ocr/{body['document_id']}", headers=headers).status_code == 404
+
+
+@pytest.mark.parametrize("account_code", ["XX", " UP ", None, 42, " "])
+def test_account_state_code_must_agree_with_bihar_tenant(account_code, mock_mongo, pipeline):
+    mock_mongo.Igwa.users.update_one(
+        {"_id": ObjectId(USER_ID)}, {"$set": {"stateIsoCode": account_code}},
+    )
+    with TestClient(main.app) as client:
+        assert upload(client, bearer()).status_code == 401
+    pipeline[0].assert_not_called()
 
 
 @pytest.mark.parametrize("claims", [
     {"state": None, "stateIsoCode": None},
     {"state": "uttar pradesh", "stateIsoCode": "br"},
     {"state": "bihar", "stateIsoCode": "xx"},
-    {"state": "bihar", "stateIsoCode": "BR"},
+    {"state": "Bihar", "stateIsoCode": " BR ", "tenantId": "up"},
+    {"state": "Uttar Pradesh", "stateIsoCode": "UP"},
     {"state": "uttar pradesh", "stateIsoCode": "up"},
 ])
 def test_tenant_claims_must_match_account(claims, pipeline):

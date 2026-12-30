@@ -104,19 +104,24 @@ def _decode(token: str) -> dict:
     return claims
 
 
+def _state_code(value: object) -> str:
+    if not isinstance(value, str) or not value.isascii():
+        raise _unauthorized()
+    code = value.strip().lower()
+    if code not in _TENANT_STATES:
+        raise _unauthorized()
+    return code
+
+
 def _resolve_tenant(claims: dict, user: dict) -> str:
     """Resolve the canonical tenant from mutually consistent token and account claims."""
-    code = claims.get("stateIsoCode")
+    code = _state_code(claims.get("stateIsoCode"))
     state = claims.get("state")
-    if (not isinstance(code, str) or code != code.strip().lower()
-            or code not in _TENANT_STATES or not isinstance(state, str)
-            or state.strip().lower() != _TENANT_STATES[code]):
+    if not isinstance(state, str) or state.strip().lower() != _TENANT_STATES[code]:
         raise _unauthorized()
-    trusted_code = user.get("tenantId", user.get("stateIsoCode"))
+    trusted_code = _state_code(user["stateIsoCode"]) if "stateIsoCode" in user else user.get("tenantId")
     trusted_state = user.get("state")
-    if (not isinstance(trusted_code, str) or trusted_code != trusted_code.strip().lower()
-            or trusted_code not in _TENANT_STATES or trusted_code != code
-            or ("stateIsoCode" in user and user["stateIsoCode"] != trusted_code)
+    if (trusted_code != code or user.get("tenantId", code) != code
             or (trusted_state is not None and (not isinstance(trusted_state, str)
                 or trusted_state.strip().lower() != _TENANT_STATES[trusted_code]))):
         raise _unauthorized()
