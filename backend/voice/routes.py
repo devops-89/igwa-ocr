@@ -927,6 +927,14 @@ async def voice(websocket: WebSocket) -> None:
 
 
 async def voice_session(websocket: WebSocket, *, dashboard_allow_writes: bool | None = None) -> None:
+    binding = auth.actor.set(None)
+    try:
+        await _run_voice_session(websocket, dashboard_allow_writes)
+    finally:
+        auth.actor.reset(binding)
+
+
+async def _run_voice_session(websocket, dashboard_allow_writes):
     request_id = str(uuid4())
     settings = get_settings()
     if dashboard_allow_writes is False:
@@ -959,6 +967,7 @@ async def voice_session(websocket: WebSocket, *, dashboard_allow_writes: bool | 
                 raise APIError(403, "untrusted_origin", "This origin is not allowed to open a voice session.")
         with initialization_stage(request_id, "authenticate"):
             user = await authenticate_opening_socket(websocket, token, settings.auth_timeout)
+            auth.actor.set(user)
         with initialization_stage(request_id, "accept"):
             await websocket.accept()
             accepted = True
@@ -985,6 +994,8 @@ async def voice_session(websocket: WebSocket, *, dashboard_allow_writes: bool | 
         async def prepare_session():
             with initialization_stage(request_id, "session_authorize", session.session_id):
                 current_user = await run_sync(auth.verify_access_token, token, abandon_on_cancel=True)
+                if current_user != user:
+                    raise APIError(401, "invalid_token", "Please sign in again.")
             with initialization_stage(request_id, "conversation", session.session_id):
                 conversation = await run_sync(
                     lambda: transcript_service.open_conversation(

@@ -1,5 +1,6 @@
 """Load bounded OCR reference material from an already authorized conversation."""
 
+from backend.tenancy import read_scope
 import json
 import re
 from uuid import UUID
@@ -65,7 +66,7 @@ def load_ocr_context(
 ) -> str | None:
     """Use completed, owner-scoped history references as the entry point to OCR storage."""
     references = repo.messages.find(
-        {"conversation_id": conversation_id, "user_id": owner, "source": "ocr", "role": "assistant",
+        {"conversation_id": conversation_id, **read_scope(owner), "user_id": owner, "source": "ocr", "role": "assistant",
          "type": "ocr_result", "status": "completed", "sequence_number": {"$lt": before_sequence}},
         {"references": 1},
     ).sort("sequence_number", -1).limit(_MAX_REFERENCE_ROWS)
@@ -81,7 +82,7 @@ def load_ocr_context(
             continue
         seen.add((document_id, job_id))
         scope = {
-            "document_id": document_id, "job_id": job_id, "user_id": owner,
+            "document_id": document_id, "job_id": job_id, **read_scope(owner), "user_id": owner,
             "conversation_id": str(conversation_id), "status": "completed", "deleted_at": None,
             "ocr_data.full_text": {"$type": "string", "$ne": ""},
         }

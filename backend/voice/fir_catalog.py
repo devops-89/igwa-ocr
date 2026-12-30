@@ -1,13 +1,15 @@
 """Owner-scoped lookup of existing OCR records. Never copy their conversation or case."""
 
+from backend.tenancy import read_scope
 from datetime import datetime
 import re
 import unicodedata
 
+from bson import ObjectId
 from pydantic import Field
 
 from backend.db import db_errors, get_db, get_ocr_db
-from backend.resource_access import _case_filter
+from backend.resource_access import _case_filter, authorize_saved
 from backend.service import APIError
 from backend.voice.function_tools import Arguments
 from backend.voice.ocr_result import document_classification, metadata_fields
@@ -55,14 +57,33 @@ def normalized(key, value):
     return " ".join(value.split())
 
 
+def _visible_parent(owner, record):
+    cid = record.get("conversation_id")
+    if not isinstance(cid, str) or not ObjectId.is_valid(cid):
+        return False
+    parent = get_db().conversations.find_one(
+        {"_id": ObjectId(cid), "user_id": owner, **read_scope(owner), "is_deleted": False},
+        {"case_id": 1, "document_id": 1, "conversation_id": 1},
+    )
+    if not parent or parent.get("conversation_id", cid) != cid:
+        return False
+    try:
+        authorize_saved(owner, parent)
+    except APIError as exc:
+        if exc.status_code != 404:
+            raise
+        return False
+    return True
+
+
 def owned_record(owner, document_id):
     with db_errors():
         record = get_ocr_db().ocr_documents.find_one(
-            {"user_id": owner, "document_id": document_id, "deleted_at": None},
+            {**read_scope(owner), "user_id": owner, "document_id": document_id, "deleted_at": None},
             {"conversation_id": 1, "document_id": 1},
         )
-    if not record:
-        raise APIError(404, "ocr_document_not_found", "The selected OCR document is unavailable.")
+        if not record or not _visible_parent(owner, record):
+            raise APIError(404, "ocr_document_not_found", "OCR document not found.")
     return record
 
 
@@ -75,13 +96,13 @@ def linked_cases(owner, document_id):
 
 
 def find(owner, args, *, conversation_id=None):
-    query = {"user_id": owner, "deleted_at": None, "$or": [{"isFir": True}, {"is_fir": True}]}
+    query = {**read_scope(owner), "user_id": owner, "deleted_at": None, "$or": [{"isFir": True}, {"is_fir": True}]}
     if conversation_id:
         query["conversation_id"] = conversation_id
         # The upload can finish before the service has classified it or saved
         # an OCR history message. Only consider such records in this chat.
         query["$or"].append({"status": {"$in": ["pending", "processing", "queued"]}})
-    projection = {"document_id": 1, "isFir": 1, "is_fir": 1, "status": 1, "metadata_status": 1,
+    projection = {"conversation_id": 1, "document_id": 1, "isFir": 1, "is_fir": 1, "status": 1, "metadata_status": 1,
                   "document_class": 1, "metadata.document_class": 1, "metadata.document_type": 1,
                   **{f"metadata.{key}": 1 for key in IDENTITY}}
     filters = {k: normalized(k, args[k]) for k in IDENTITY if args.get(k)}
@@ -96,7 +117,7 @@ def find(owner, args, *, conversation_id=None):
                 if not doc or any(normalized(k, fields.get(k, "")) != v for k, v in filters.items()):
                     continue
                 classification = document_classification(record)
-                if classification == "NON_FIR":
+                if classification == "NON_FIR" or not _visible_parent(owner, record):
                     continue
                 count += 1
                 if count <= offset:

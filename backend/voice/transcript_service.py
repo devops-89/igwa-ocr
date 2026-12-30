@@ -1,5 +1,6 @@
 """Persist finalized Live transcripts using the shared chat-history repository."""
 
+from backend.tenancy import read_scope
 from backend import history_service
 from backend.db import db_errors
 from backend.history_context import generate_title
@@ -18,7 +19,7 @@ def load_context(user, conversation_id, include_case_data):
         repo = history_service._repo()
         doc = history_service.resolve_conversation(repo, user, conversation_id)
         case_linked = any(doc.get(key) for key in ("case_id", "document_id", "case_context"))
-        ocr_scope = {"conversation_id": doc["_id"], "user_id": user.user_id,
+        ocr_scope = {"conversation_id": doc["_id"], **read_scope(user.user_id), "user_id": user.user_id,
                      "source": "ocr", "type": "ocr_result", "status": "completed"}
         has_ocr = repo.messages.find_one(ocr_scope, {"_id": 1}) is not None
         if (case_linked or has_ocr) and not include_case_data:

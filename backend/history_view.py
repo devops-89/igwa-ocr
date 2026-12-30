@@ -1,5 +1,6 @@
 """Read models for the Flutter conversation history."""
 
+from backend.tenancy import read_scope
 from datetime import timezone
 from functools import lru_cache
 from typing import Any, Literal
@@ -128,7 +129,7 @@ def _case_data(case):
 
 
 _DIARY_FIELDS = {key: 1 for key in (
-    "contentRevision", "pdfRevision", "pdfUrl", "downloadUrl", "createdById",
+    "caseId", "contentRevision", "pdfRevision", "pdfUrl", "downloadUrl", "createdById",
     "diaryNo", "diaryDate", "createdAt", "isLocked",
 )}
 
@@ -154,7 +155,7 @@ class HistoryView:
             return None
         if diary_id is not None and case_id in self._turn_diaries:
             return self._turn_diaries[case_id].get(ObjectId(diary_id))
-        scope = {"caseId": {"$in": [case_id, ObjectId(case_id)]}, "deletedAt": None}
+        scope = {"caseId": {"$in": [case_id, ObjectId(case_id)]}, **read_scope(self.owner), "deletedAt": None}
         if diary_id is not None:
             scope["_id"] = ObjectId(diary_id)
         return self.repo.database.case_diaries.find_one(
@@ -181,7 +182,7 @@ class HistoryView:
     def message_data(self, case_id, message):
         data = dict(message.get("data") or {})
         refs = message.get("references") or {}
-        url_fields = ("pdf_download_url", "download_url", "diary_pdf_url")
+        url_fields = ("pdf_download_url", "download_url", "diary_pdf_url", "case_pdf_url", "pdf_url")
         if not any(field in data for field in url_fields):
             return data
         if message.get("type") not in ("diary_generated", "progress_added", "evidence_added", "diary_locked"):
@@ -197,7 +198,7 @@ class HistoryView:
             old_url = data[field]
             legacy_diary_path = (isinstance(old_url, str) and
                                  old_url.split("?", 1)[0].endswith(f"/download-pdf/{diary_id}"))
-            if field == "diary_pdf_url" or (legacy_diary_path and message.get("type") != "progress_added"):
+            if field in ("diary_pdf_url", "pdf_url") or (legacy_diary_path and message.get("type") != "progress_added"):
                 data[field] = self.diary_url(diary)
             else:
                 data[field] = _public_blob_url(case.get("casePdfUrl")) if diary else None
@@ -223,7 +224,7 @@ class HistoryView:
             raise APIError(404, "conversation_not_found", "Conversation not found.")
         case_id = str(case["_id"]) if case else None
         diary = self.diary(case_id)
-        scope = {"conversation_id": doc["_id"], "user_id": self.owner, "status": "completed"}
+        scope = {"conversation_id": doc["_id"], **read_scope(self.owner), "user_id": self.owner, "status": "completed"}
         turns = []
         uploads = []
         pending = {}
@@ -234,7 +235,7 @@ class HistoryView:
                        if (ref := message.get("references")) and str(ref.get("case_id")) == case_id
                        and ObjectId.is_valid(ref.get("diary_id"))}
                 self._turn_diaries[case_id] = {d["_id"]: d for d in self.repo.database.case_diaries.find(
-                    {"caseId": {"$in": [case_id, ObjectId(case_id)]}, "deletedAt": None, "_id": {"$in": list(ids)}},
+                    {"caseId": {"$in": [case_id, ObjectId(case_id)]}, **read_scope(self.owner), "deletedAt": None, "_id": {"$in": list(ids)}},
                     _DIARY_FIELDS,
                 )} if ids else {}
         for message in messages:
@@ -392,19 +393,19 @@ class HistoryView:
 
     def _edited(self, diary):
         return self.repo.database.case_diary_entries.find_one(
-            {"caseDiaryId": str(diary["_id"]), "deletedAt": None,
+            {"caseId": diary["caseId"], "caseDiaryId": str(diary["_id"]), **read_scope(self.owner), "deletedAt": None,
              "$or": [{"updatedAt": None}, {"updatedAt": {"$gt": diary["createdAt"]}}]}, {"_id": 1},
         )
 
     def _evidence_records(self, case_id, diary_id, ids, fields):
         return self.repo.database.evidences.find(
-            {"caseId": case_id, "diaryId": diary_id, "deletedAt": None, "evidenceId": {"$in": ids}},
+            {"caseId": case_id, "diaryId": diary_id, **read_scope(self.owner), "deletedAt": None, "evidenceId": {"$in": ids}},
             {field: 1 for field in (*fields, "localPath", "blobUrl", "url", "fileUrl")},
         )
 
     def _ocr(self, cid, document_id, job_id):
         return self.repo.database.ocr_documents.find_one(
-            {"document_id": document_id, "job_id": job_id, "user_id": self.owner,
+            {"document_id": document_id, "job_id": job_id, **read_scope(self.owner), "user_id": self.owner,
              "conversation_id": cid, "status": "completed", "deleted_at": None},
             {"_id": 0, "document_id": 1, "job_id": 1, "status": 1, "filename": 1,
              "isFir": 1, "ocr_data": 1, "metadata": 1, "metadata_status": 1, "message": 1},

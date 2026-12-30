@@ -78,12 +78,12 @@ def test_pages_and_references(hc, admin, mongo, fmt):
                 break
             params["cursor"] = page["next_cursor"]
         assert len(pages) == (4 if route and fmt == "raw" else 2)
-    mongo.ocr_documents.insert_one({"document_id": "foreign", "conversation_id": cid,
+    mongo.ocr_documents.insert_one({"tenantId": "br", "document_id": "foreign", "conversation_id": cid,
                                     "status": "completed", "user_id": str(hc.users["bob"])})
     mongo.messages.update_many({"conversation_id": ObjectId(cid), "role": "assistant"},
                                {"$set": {"references": {"ocr_document_id": "foreign"}}})
     assert hc.get(url + suffix + "?format=" + fmt, headers=admin).status_code == 404
-    foreign = mongo.cases.insert_one({"createdById": str(hc.users["bob"])}).inserted_id
+    foreign = mongo.cases.insert_one({"tenantId": "br", "createdById": str(hc.users["bob"])}).inserted_id
     mongo.conversations.update_one({"_id": ObjectId(cid)}, {"$set": {"case_id": str(foreign)}})
     assert hc.get(url + suffix, headers=admin).status_code == 404
 
@@ -100,21 +100,21 @@ def test_mixed_history(hc, admin, mongo):
     cid = chat(hc, hc.alice).json()["conversation_id"]
     oid = ObjectId(cid)
     mongo.messages.update_many({"conversation_id": oid}, {"$set": {"source": "voice"}})
-    case = str(mongo.cases.insert_one({"createdById": uid}).inserted_id)
+    case = str(mongo.cases.insert_one({"tenantId": "br", "createdById": uid}).inserted_id)
     mongo.conversations.update_one({"_id": oid}, {"$set": {"case_id": case}})
-    diary = str(mongo.case_diaries.insert_one({"caseId": case, "diaryNo": 1, "isLocked": True}).inserted_id)
+    diary = str(mongo.case_diaries.insert_one({"tenantId": "br", "caseId": case, "diaryNo": 1, "isLocked": True}).inserted_id)
     refs = {"case_id": case, "diary_id": diary}
     pdf = "https://example.org/fir.pdf"
-    mongo.ocr_documents.insert_one({
+    mongo.ocr_documents.insert_one({"tenantId": "br",
         "document_id": "doc", "job_id": "job", "user_id": uid, "conversation_id": cid,
         "status": "completed", "filename": "FIR.pdf",
         "original_file": {"upload_status": "completed", "storage_url": pdf},
     })
-    mongo.evidences.insert_one({"caseId": case, "diaryId": diary, "evidenceId": "E1",
+    mongo.evidences.insert_one({"tenantId": "br", "caseId": case, "diaryId": diary, "evidenceId": "E1",
                                 "originalFilename": "e.jpg"})
     at = mongo.conversations.find_one({"_id": oid})["created_at"]
     for i, kind in enumerate(["ocr_result", "diary_generated", "progress_added", "evidence_added", "diary_locked"]):
-        common = {"user_id": uid, "conversation_id": oid, "status": "completed", "request_id": str(i),
+        common = {"tenantId": "br","user_id": uid, "conversation_id": oid, "status": "completed", "request_id": str(i),
                   "created_at": at, "updated_at": at, "source": "ocr" if not i else "case_diary"}
         mongo.messages.insert_many([
             {**common, "role": "user", "sequence_number": 3 + 2*i, "type": "text", "content": "request"},

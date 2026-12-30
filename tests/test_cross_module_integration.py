@@ -29,7 +29,8 @@ def _load(monkeypatch, name, path):
     return module
 
 
-def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, mongo, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, mongo, monkeypatch, legacy):
     ocr_dir = WORKSPACE / "Igwa_ocr" / "services" / "ocr"
     diary_dir = WORKSPACE / "igwa_diary" / "igwa_diary"
     if not (ocr_dir / "history.py").is_file() or not (diary_dir / "history.py").is_file():
@@ -41,6 +42,7 @@ def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, 
     _module(monkeypatch, "config.settings", get_settings=lambda: SimpleNamespace(
         chat_history_enabled=True, mongodb_db_name="Igwa",
     ))
+    policy = ocr_package.legacy_bihar = _load(monkeypatch, "services.ocr.legacy_bihar", ocr_dir / "legacy_bihar.py")
     schemas = _load(monkeypatch, "services.ocr.schemas", ocr_dir / "schemas.py")
     storage = _load(monkeypatch, "services.ocr.storage", ocr_dir / "storage.py")
     ocr_package.storage = storage
@@ -50,13 +52,54 @@ def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, 
     # Mongomock has no sessions. Run the production persistence callback against the isolated database.
     monkeypatch.setattr(ocr_history, "_transaction", lambda callback: callback(None))
 
-    _module(monkeypatch, "igwa_diary", __path__=[])
-    _module(monkeypatch, "igwa_diary.database", get_db=lambda: mongo, case_access_filter=_case_filter)
+    package = _module(monkeypatch, "igwa_diary", __path__=[])
+    states = package.state_config = _load(monkeypatch, "igwa_diary.state_config", diary_dir / "state_config.py")
+    package.legacy_bihar = _load(monkeypatch, "igwa_diary.legacy_bihar", diary_dir / "legacy_bihar.py")
+    scoped = _load(monkeypatch, "igwa_diary.tenant_db", diary_dir / "tenant_db.py")
+    owner = str(hc.users["alice"])
+    if legacy:
+        import jwt
+        import time
+        from backend import auth
+        from tests.test_chat_history import SECRET
+        monkeypatch.setenv("IGWA_LEGACY_BIHAR_USER_IDS", owner)
+        mongo.users.update_one({"_id": hc.users["alice"]}, {"$unset": {"state": "", "stateIsoCode": ""}})
+        token = jwt.encode(dict(sub=owner, exp=int(time.time())+300, tokenVersion=3), SECRET)
+        hc.alice = {"Authorization": "Bearer " + token}
+        user = auth.verify_access_token(token)
+        assert user.legacy
+        auth.actor.set(user)
+        policy.legacy_user.set(owner)
+    states.actor.set(states.Actor(owner, "br", legacy))
+    scoped_db = scoped.ScopedDatabase(mongo, _case_filter)
+    package.database = _module(monkeypatch, "igwa_diary.database", get_db=lambda: scoped_db,
+                               case_access_filter=_case_filter, get_mongo_client=lambda: mongo.client,
+                               get_db_name=lambda: mongo.name)
+    if legacy:
+        # Feed the same signed bytes to the three production verifiers.
+        import asyncio
+        from fastapi import Request
+        from pydantic import SecretStr
+        monkeypatch.setenv("DIARY_JWT_ACCESS_SECRET", SECRET)
+        monkeypatch.setenv("DIARY_JWT_USER_CLAIM", "sub")
+        monkeypatch.setenv("DIARY_JWT_ALGORITHM", "HS256")
+        diary_auth = _load(monkeypatch, "igwa_diary.auth", diary_dir / "auth.py")
+        request = Request({"type": "http", "method": "GET", "headers": [
+            (b"authorization", hc.alice["Authorization"].encode())]})
+        assert asyncio.run(diary_auth.require_user(request)) == owner
+        assert request.state.legacy and request.state.tenant_id == "br"
+        settings = SimpleNamespace(jwt_secret=SecretStr(SECRET), jwt_algorithm="HS256", jwt_user_claim="sub",
+            diary_jwt_type_claim="", diary_jwt_access_type="", diary_jwt_access_key_only=True,
+            diary_jwt_required_claims="", jwt_issuer=None, jwt_audience=None, jwt_token_version_claim="tokenVersion")
+        monkeypatch.setattr(sys.modules["config.settings"], "get_auth_settings", lambda: settings, raising=False)
+        ocr_auth = _load(monkeypatch, "services.ocr.auth", ocr_dir / "auth.py")
+        monkeypatch.setattr(ocr_auth, "get_mongo_client", lambda: {"Igwa": mongo})
+        assert ocr_auth._check_user(ocr_auth._decode(token)) == (owner, "br")
     diary_history = _load(monkeypatch, "igwa_diary.history", diary_dir / "history.py")
     monkeypatch.setattr(diary_history.DiaryHistory, "transaction", staticmethod(lambda callback: callback(None)))
 
     owner = str(hc.users["alice"])
-    upload = ocr_history.resolve(owner, None)
+    upload = ocr_history.resolve(owner, "br", None)
     doc_id = str(uuid4())
     output = schemas.OCRUploadResponse(
         conversation_id=upload.id, document_id=doc_id, job_id=doc_id, filename="fir.pdf",
@@ -66,11 +109,15 @@ def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, 
     ocr_history.persist_upload(upload, output, utcnow(), utcnow())
     for status in ("processing", "completed"):
         ocr_history.finish_metadata(
-            doc_id, user_id=owner, conversation_id=output.conversation_id,
+            doc_id, user_id=owner, tenant_id="br", conversation_id=output.conversation_id,
             metadata_status=schemas.MetadataStatus(status),
             metadata={"fir_number": "12/2026"} if status == "completed" else None,
             isFir=status == "completed",
         )
+    if legacy:
+        for collection in (mongo.conversations, mongo.messages, mongo.ocr_documents):
+            assert collection.find_one()["tenantId"] == "br"
+            collection.update_many({}, {"$unset": {"tenantId": ""}})
     stored_ocr = mongo.ocr_documents.find_one({"document_id": doc_id})
 
     response = hc.post("/python/chat/", json={
@@ -80,15 +127,19 @@ def test_local_adapters_share_one_ocr_chat_diary_progress_evidence_timeline(hc, 
     context = json.loads(FakeRag.last["ocr_context"])[0]
     assert "stolen motorcycle" in context["text_excerpt"] and context["metadata"]["fir_number"] == "12/2026"
 
-    case = {"_id": hc.users["alice"], "createdById": owner, "firNumber": "12/2026"}
+    case = {"tenantId": "br", "_id": hc.users["alice"], "createdById": owner, "firNumber": "12/2026"}
     url = "https://test.public.blob.vercel-storage.com/cases/locked.pdf"
     diary_url = "https://test.public.blob.vercel-storage.com/diaries/locked.pdf"
     case["casePdfUrl"] = url
+    if legacy:
+        case.pop("tenantId")
+    else:
+        case["templateVersion"] = "v1"
     mongo.cases.insert_one(case)
     case_id = str(case["_id"])
     diary = diary_history.DiaryHistory.resolve(owner, output.conversation_id, case=case)
-    evidence = mongo.evidences.insert_one({"caseId": case_id}).inserted_id
-    diary_id = str(mongo.case_diaries.insert_one({"caseId": case_id, "diaryNo": 1, "isLocked": True,
+    evidence = mongo.evidences.insert_one({"tenantId": "br", "caseId": case_id}).inserted_id
+    diary_id = str(mongo.case_diaries.insert_one({"tenantId": "br", "caseId": case_id, "diaryNo": 1, "isLocked": True,
                                                     "pdfUrl": diary_url}).inserted_id)
     operations = [
         ("generation", ("text", "diary_generated"), {"case_id": case_id}),

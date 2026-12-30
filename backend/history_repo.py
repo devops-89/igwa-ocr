@@ -6,6 +6,7 @@ the client) and, for conversations, ``is_deleted: False``. IDs are converted to
 inject Mongo operators into a filter.
 """
 
+from backend.tenancy import read_scope, tenant_id
 import base64
 import json
 import re
@@ -134,6 +135,7 @@ class HistoryRepo:
         fields = {
             "_id": oid,
             "conversation_id": str(oid),
+            "chat_type": "case_diary" if case_id else "query",
             "title": title,
             "title_source": title_source,  # default | auto | manual - auto titles never overwrite manual ones
             "summary": None,
@@ -149,12 +151,12 @@ class HistoryRepo:
             "deleted_at": None,
         }
         if creation_request_id is None:
-            doc = {"user_id": user_id, "is_deleted": False, **fields}
+            doc = {"tenantId": tenant_id(), "user_id": user_id, "is_deleted": False, **fields}
             self.conversations.insert_one(doc)
             return doc
 
         # Atomic get-or-create so a retried "new conversation" request cannot create two.
-        key = {"user_id": user_id, "creation_request_id": creation_request_id}
+        key = {"tenantId": tenant_id(), "user_id": user_id, "creation_request_id": f"{tenant_id()}/{creation_request_id}"}
         fields["is_deleted"] = False
         for attempt in range(2):
             try:
@@ -167,17 +169,17 @@ class HistoryRepo:
         raise AssertionError("unreachable")
 
     def get_conversation(self, user_id: str, conversation_id: ObjectId) -> dict[str, Any] | None:
-        return self.conversations.find_one({"_id": conversation_id, "user_id": user_id, "is_deleted": False})
+        return self.conversations.find_one({"_id": conversation_id, **read_scope(user_id), "user_id": user_id, "is_deleted": False})
 
     def list_conversations(
         self, user_id: str, *, limit: int, cursor: str | None, query: str | None, case_ids: list[str] | None,
         visible: Callable[[dict[str, Any]], bool]
     ) -> tuple[list[dict[str, Any]], str | None, bool]:
         filt: dict[str, Any] = {
-            "user_id": user_id, "is_deleted": False,
+            **read_scope(user_id), "user_id": user_id, "is_deleted": False,
         }
         if case_ids is not None:
-            filt["$and"] = [{"$or": [{"case_id": None, "document_id": None}, {"case_id": {"$in": case_ids}}]}]
+            filt.setdefault("$and", []).append({"$or": [{"case_id": None, "document_id": None}, {"case_id": {"$in": case_ids}}]})
         if query:
             filt["title"] = {"$regex": re.escape(query), "$options": "i"}  # escaped: literal text only
         if cursor:
@@ -208,7 +210,7 @@ class HistoryRepo:
 
     def rename(self, user_id: str, conversation_id: ObjectId, title: str) -> dict[str, Any] | None:
         return self.conversations.find_one_and_update(
-            {"_id": conversation_id, "user_id": user_id, "is_deleted": False},
+            {"_id": conversation_id, **read_scope(user_id), "user_id": user_id, "is_deleted": False},
             {"$set": {"title": title, "title_source": "manual", "updated_at": utcnow()}},
             return_document=ReturnDocument.AFTER,
         )
@@ -216,14 +218,14 @@ class HistoryRepo:
     def soft_delete(self, user_id: str, conversation_id: ObjectId) -> bool:
         now = utcnow()
         result = self.conversations.update_one(
-            {"_id": conversation_id, "user_id": user_id, "is_deleted": False},
+            {"_id": conversation_id, **read_scope(user_id), "user_id": user_id, "is_deleted": False},
             {"$set": {"is_deleted": True, "deleted_at": now, "updated_at": now}},
         )
         return result.modified_count == 1
 
     def set_auto_title(self, user_id: str, conversation_id: ObjectId, title: str) -> bool:
         result = self.conversations.update_one(
-            {"_id": conversation_id, "user_id": user_id, "is_deleted": False, "title_source": "default"},
+            {"_id": conversation_id, **read_scope(user_id), "user_id": user_id, "is_deleted": False, "title_source": "default"},
             {"$set": {"title": title, "title_source": "auto"}},
         )
         return result.modified_count == 1
@@ -231,7 +233,7 @@ class HistoryRepo:
     def allocate_sequences(self, user_id: str, conversation_id: ObjectId, count: int) -> int | None:
         """Atomically reserve ``count`` consecutive sequence numbers; returns the first (None if no access)."""
         before = self.conversations.find_one_and_update(
-            {"_id": conversation_id, "user_id": user_id, "is_deleted": False},
+            {"_id": conversation_id, **read_scope(user_id), "user_id": user_id, "is_deleted": False},
             {"$inc": {"next_sequence": count}},
             return_document=ReturnDocument.BEFORE,
         )
@@ -242,7 +244,7 @@ class HistoryRepo:
     def associate(self, user_id: str, current: dict, case_id: str | None, document_id: str | None) -> dict | None:
         """Compare both references so concurrent operations cannot overwrite a link."""
         return self.conversations.find_one_and_update(
-            {"_id": current["_id"], "user_id": user_id, "is_deleted": False,
+            {"_id": current["_id"], **read_scope(user_id), "user_id": user_id, "is_deleted": False,
              "case_id": current.get("case_id"), "document_id": current.get("document_id")},
             {"$set": {"case_id": case_id, "document_id": document_id}, "$max": {"updated_at": utcnow()}},
             return_document=ReturnDocument.AFTER,
@@ -253,28 +255,28 @@ class HistoryRepo:
     ) -> None:
         if case_context:
             self.conversations.update_one(
-                {"_id": conversation_id, "user_id": user_id, "is_deleted": False,
+                {"_id": conversation_id, **read_scope(user_id), "user_id": user_id, "is_deleted": False,
                  "$or": [{"case_context_sequence": None}, {"case_context_sequence": {"$lt": sequence}}]},
                 {"$set": {"case_context": case_context, "case_context_sequence": sequence}},
             )
 
     def save_summary(self, user_id: str, conversation_id: ObjectId, summary: str, upto_sequence: int) -> None:
         self.conversations.update_one(
-            {"_id": conversation_id, "user_id": user_id, "is_deleted": False,
+            {"_id": conversation_id, **read_scope(user_id), "user_id": user_id, "is_deleted": False,
              "$or": [{"summary_upto_sequence": None}, {"summary_upto_sequence": {"$lt": upto_sequence}}]},
             {"$set": {"summary": summary or None, "summary_upto_sequence": upto_sequence}},
         )
 
     def message_count(self, user_id: str, conversation_id: ObjectId) -> int:
         return self.messages.count_documents({
-            "conversation_id": conversation_id, "user_id": user_id, "status": "completed",
+            "conversation_id": conversation_id, **read_scope(user_id), "user_id": user_id, "status": "completed",
         })
 
     def fir_ocr_metadata(self, user_id: str, conversation_cases: dict[ObjectId, str], *, max_refs: int | None = None) -> dict[ObjectId, dict]:
         if not conversation_cases:
             return {}
         messages = self.messages.find(
-            {"conversation_id": {"$in": list(conversation_cases)}, "user_id": user_id,
+            {"conversation_id": {"$in": list(conversation_cases)}, **read_scope(user_id), "user_id": user_id,
              "source": "ocr", "role": "assistant", "type": "ocr_result", "status": "completed"},
             {"conversation_id": 1, "references": 1},
         ).sort("sequence_number", 1)
@@ -296,7 +298,7 @@ class HistoryRepo:
         fir_numbers = {str(case["_id"]): _fir_number(case.get("firNumber")) for case in cases}
         documents = self.database.ocr_documents.find(
             {"document_id": {"$in": list({document_id for _, document_id, _ in references})},
-             "user_id": user_id, "status": "completed", "deleted_at": None, "isFir": True},
+             **read_scope(user_id), "user_id": user_id, "status": "completed", "deleted_at": None, "isFir": True},
             {"conversation_id": 1, "document_id": 1, "job_id": 1,
              "metadata.title": 1, "metadata.complainant_name": 1, "metadata.fir_number": 1},
         )
@@ -321,7 +323,7 @@ class HistoryRepo:
             row["_id"]: row["count"]
             for row in self.messages.aggregate([
                 {"$match": {
-                    "user_id": user_id, "conversation_id": {"$in": conversation_ids}, "status": "completed",
+                    **read_scope(user_id), "user_id": user_id, "conversation_id": {"$in": conversation_ids}, "status": "completed",
                 }},
                 {"$group": {"_id": "$conversation_id", "count": {"$sum": 1}}},
             ])
@@ -330,7 +332,7 @@ class HistoryRepo:
     def touch(self, user_id: str, conversation_id: ObjectId, *, at: datetime) -> None:
         # Completed messages are append-only. A slower reconciliation must not lower the count.
         count = self.message_count(user_id, conversation_id)
-        scope = {"_id": conversation_id, "user_id": user_id, "is_deleted": False}
+        scope = {"_id": conversation_id, **read_scope(user_id), "user_id": user_id, "is_deleted": False}
         activity = {"message_count": count, "updated_at": at}
         initialized = self.conversations.update_one(
             {**scope, "last_message_at": None},
@@ -360,7 +362,7 @@ class HistoryRepo:
         now = utcnow()
         doc = {
             "conversation_id": conversation_id,
-            "user_id": user_id,
+            "tenantId": tenant_id(), "user_id": user_id,
             "role": role,
             "type": type,
             "source": source,
@@ -382,7 +384,7 @@ class HistoryRepo:
         return doc
 
     def find_by_request(self, user_id: str, conversation_id: ObjectId, role: str, request_id: str) -> dict[str, Any] | None:
-        return self.messages.find_one({"conversation_id": conversation_id, "user_id": user_id, "role": role, "request_id": request_id})
+        return self.messages.find_one({"conversation_id": conversation_id, **read_scope(user_id), "user_id": user_id, "role": role, "request_id": request_id})
 
     def claim_assistant(self, user_id: str, message_id: ObjectId, stale_after_seconds: int) -> dict[str, Any] | None:
         """Atomically move a failed/cancelled/stale-processing reply back to processing (None = lost the race)."""
@@ -391,7 +393,7 @@ class HistoryRepo:
         return self.messages.find_one_and_update(
             {
                 "_id": message_id,
-                "user_id": user_id,
+                **read_scope(user_id), "user_id": user_id,
                 "role": "assistant",
                 "$or": [
                     {"status": {"$in": ["failed", "cancelled", "pending"]}},
@@ -407,7 +409,7 @@ class HistoryRepo:
     ) -> dict | None:
         """Complete only the worker's current claim and return the persisted result."""
         return self.messages.find_one_and_update(
-            {"_id": message_id, "user_id": user_id, "role": "assistant", "status": "processing",
+            {"_id": message_id, **read_scope(user_id), "user_id": user_id, "role": "assistant", "status": "processing",
              "attempt_id": attempt_id},
             {"$set": {"status": "completed", "content": content, "metadata": metadata, "updated_at": utcnow()}},
             return_document=ReturnDocument.AFTER,
@@ -415,7 +417,7 @@ class HistoryRepo:
 
     def end_assistant(self, user_id: str, message_id: ObjectId, attempt_id: ObjectId, status: str, metadata: dict[str, Any]) -> None:
         self.messages.update_one(
-            {"_id": message_id, "user_id": user_id, "role": "assistant", "status": "processing", "attempt_id": attempt_id},
+            {"_id": message_id, **read_scope(user_id), "user_id": user_id, "role": "assistant", "status": "processing", "attempt_id": attempt_id},
             {"$set": {"status": status, "metadata": metadata, "updated_at": utcnow()}},
         )
 
@@ -424,7 +426,7 @@ class HistoryRepo:
         completed_answers: bool = False,
     ) -> tuple[list[dict[str, Any]], str | None, bool]:
         """The newest ``limit`` messages older than ``cursor``, returned oldest-first."""
-        filt: dict[str, Any] = {"conversation_id": conversation_id, "user_id": user_id}
+        filt: dict[str, Any] = {"conversation_id": conversation_id, **read_scope(user_id), "user_id": user_id}
         if completed_answers:
             filt.update(role="assistant", status="completed")
         if cursor:
@@ -448,7 +450,7 @@ class HistoryRepo:
             self.messages.find(
                 {
                     "conversation_id": conversation_id,
-                    "user_id": user_id,
+                    **read_scope(user_id), "user_id": user_id,
                     "status": "completed",
                     "source": {"$in": [None, "chatbot", "voice"]},
                     "type": {"$in": [None, "text"]},
@@ -466,7 +468,7 @@ class HistoryRepo:
         questions = list(self.messages.find(
             {
                 "conversation_id": conversation_id,
-                "user_id": user_id,
+                **read_scope(user_id), "user_id": user_id,
                 "role": "user",
                 "status": "completed",
                 "source": {"$in": [None, "chatbot", "voice"]},
@@ -477,7 +479,7 @@ class HistoryRepo:
         ).sort("sequence_number", 1).limit(limit))
         answers = self.messages.distinct("sequence_number", {
             "conversation_id": conversation_id,
-            "user_id": user_id,
+            **read_scope(user_id), "user_id": user_id,
             "role": "assistant",
             "status": "completed",
             "source": {"$in": [None, "chatbot", "voice"]},

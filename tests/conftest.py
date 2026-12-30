@@ -55,15 +55,18 @@ def legacy_client(monkeypatch, client):
     from tests.test_chat_history import SECRET, auth
 
     database = mongomock.MongoClient()["legacy_test"]
-    account = database["users"].insert_one({"status": "ACTIVE"}).inserted_id
+    account = database["users"].insert_one({"status": "ACTIVE", "state": "bihar", "stateIsoCode": "br"}).inserted_id
     monkeypatch.setenv("JWT_SECRET", SECRET)
     monkeypatch.setenv("CHAT_HISTORY_ENABLED", "false")
     get_settings.cache_clear()
     client.headers.update(auth(account))
     client.user_id = str(account)
+    from backend.auth import actor, AuthenticatedUser
+    binding = actor.set(AuthenticatedUser(str(account), "bihar", "br"))
     db.override_database(database)
     try:
         yield client
     finally:
+        actor.reset(binding)
         db.override_database(None)
         get_settings.cache_clear()

@@ -255,10 +255,10 @@ def test_real_tools_revalidate_and_scope_data(voice, mongo, monkeypatch):
     from backend.voice.session_manager import VoiceSession
     from backend.voice.tool_executor import ToolExecutor
 
-    user = AuthenticatedUser(str(client.users["alice"]))
+    user = AuthenticatedUser(str(client.users["alice"]), "bihar", "br")
     cid = str(transcript_service.open_conversation(user, None)["_id"])
-    owned = str(mongo.cases.insert_one({"createdById": user.user_id, "status": "OPEN"}).inserted_id)
-    other = str(mongo.cases.insert_one({"createdById": str(client.users["bob"]), "status": "CLOSED"}).inserted_id)
+    owned = str(mongo.cases.insert_one({"tenantId": "br", "createdById": user.user_id, "status": "OPEN"}).inserted_id)
+    other = str(mongo.cases.insert_one({"tenantId": "br", "createdById": str(client.users["bob"]), "status": "CLOSED"}).inserted_id)
     latest_id = str(ObjectId())
     calls = []
 
@@ -294,7 +294,7 @@ def test_history_retries_and_start_retries_are_idempotent(voice, mongo):
     from backend.auth import AuthenticatedUser
     from backend.voice import transcript_service
 
-    user = AuthenticatedUser(str(client.users["alice"]))
+    user = AuthenticatedUser(str(client.users["alice"]), "bihar", "br")
     conversation_ids = []
     for _ in range(2):
         with client.websocket_connect(LIVE, headers=client.alice) as socket:

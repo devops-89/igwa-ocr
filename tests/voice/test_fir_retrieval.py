@@ -70,7 +70,8 @@ def test_websocket_restores_verified_fir_and_approves_after_reconnect(flow, voic
 
 def test_fir_search_selection_and_reuse_across_conversations(flow, mongo, monkeypatch):
     user, cid, case, _, doc, foreign, _, posts, events, build = flow
-    source = str(ObjectId())
+    mongo.ocr_documents.delete_one({"document_id": doc})
+    source = str(transcript_service.open_conversation(user, None)["_id"])
     other = str(uuid4())
     metadata = {"fir_number": "86/2024", "police_station": "Station", "district": "District",
                 "fir_date": "2026-12-06", "complainant_name": "Fixture",
@@ -81,7 +82,7 @@ def test_fir_search_selection_and_reuse_across_conversations(flow, mongo, monkey
         (other, user.user_id, {**metadata, "police_station": "West", "district": "Other", "fir_date": "2024-08-21"}),
         (foreign, str(ObjectId()), metadata),
     ):
-        mongo.ocr_documents.insert_one({"document_id": identity, "conversation_id": source, "user_id": owner,
+        mongo.ocr_documents.insert_one({"tenantId": "br", "document_id": identity, "conversation_id": source, "user_id": owner,
                                         "isFir": True, "metadata": fields, "metadata_status": "completed",
                                         "status": "completed", "ocr_data": {"full_text": "Private FIR"}})
     request = workflow.api_client.request
@@ -202,7 +203,7 @@ def test_disconnect_mid_ocr_then_recover_in_new_workflow(flow):
 
 def test_number_lookup_existing_diary_and_case_conflict(flow, mongo):
     user, cid, case, _, doc, _, state, posts, events, build = flow
-    mongo.ocr_documents.insert_one({"document_id": doc, "user_id": user.user_id, "conversation_id": cid,
+    mongo.ocr_documents.insert_one({"tenantId": "br", "document_id": doc, "user_id": user.user_id, "conversation_id": cid,
                                     "status": "completed", "metadata_status": "completed", "isFir": True,
                                     "metadata": {"fir_number": "42/2026"}})
     mongo.cases.update_one({"_id": ObjectId(case)}, {"$set": {"firDocument": doc}})
@@ -224,7 +225,7 @@ def test_number_lookup_existing_diary_and_case_conflict(flow, mongo):
         assert not stored.get("case_id") and not stored["voice_workflow"].get("case_id")
         assert stored["voice_workflow"]["document_id"] == doc
 
-        unrelated = str(mongo.cases.insert_one({"createdById": user.user_id, "firNumber": "99/26"}).inserted_id)
+        unrelated = str(mongo.cases.insert_one({"tenantId": "br", "createdById": user.user_id, "firNumber": "99/26"}).inserted_id)
         mongo.conversations.update_one({"_id": ObjectId(fresh_id)}, {"$set": {"case_id": unrelated}})
         resumed, tool = build(fresh_id)
         await resumed.restore(user, transcript_service.open_conversation(user, fresh_id))

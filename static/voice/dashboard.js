@@ -781,7 +781,8 @@ function authorizedReview(s, event, body = event.preview) {
     && conversation_id === s.id
     && ['fir_number', 'police_station', 'district', 'fir_date', 'complainant_name']
       .every(key => typeof body[key] === 'string' && body[key].trim())
-    && application?.found === true && typeof narrative === 'string' && narrative.trim().length > 0
+    && ((application === null && event.preview.application === null)
+      || (application?.found === true && typeof narrative === 'string' && narrative.trim().length > 0))
     && (case_number == null || typeof case_number === 'string');
 }
 
@@ -829,7 +830,7 @@ function reviewControls(s) {
     : !edits ? 'Enter valid JSON and preserve the application and linkage fields.'
     : allowed ? (event.operation === 'generate_case_diary'
       ? 'Review and edit the metadata before approving.' : 'Review the proposed fields before approving.')
-    : 'Approval requires the verified FIR and its application narrative.');
+    : 'Approval requires a valid verified FIR preview.');
   el('approve').disabled = !allowed;
 }
 

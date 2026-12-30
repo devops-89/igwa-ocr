@@ -6,6 +6,7 @@ from pymongo import timeout
 from pymongo.errors import PyMongoError
 
 from backend.db import get_ocr_db
+from backend.tenancy import read_scope
 from backend.service import APIError
 
 
@@ -52,7 +53,7 @@ def pdf_fields(owner, conversation_id, references, *, include_stored_content_typ
     try:
         with timeout(0.25):
             records = list(get_ocr_db().ocr_documents.find(
-                {"document_id": {"$in": list(fields)}, "user_id": owner,
+                {"document_id": {"$in": list(fields)}, **read_scope(owner), "user_id": owner,
                  "conversation_id": str(conversation_id), "deleted_at": None},
                 _PROJECTION,
             ))

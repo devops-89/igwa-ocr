@@ -18,7 +18,7 @@ def history(hc, mongo):
     owner = str(hc.users["alice"])
     cid = ObjectId()
     now = datetime.now(timezone.utc)
-    mongo.conversations.insert_one({
+    mongo.conversations.insert_one({"tenantId": "br",
         "_id": cid, "user_id": owner, "is_deleted": False, "title": "PDF history",
         "created_at": now, "updated_at": now, "last_message_at": now,
     })
@@ -27,7 +27,7 @@ def history(hc, mongo):
         new = ref is None
         ref = ref or str(uuid4())
         if new and state != "missing":
-            record = {"document_id": ref, "user_id": record_owner, "conversation_id": record_cid,
+            record = {"tenantId": "br", "document_id": ref, "user_id": record_owner, "conversation_id": record_cid,
                       "job_id": ref, "status": "completed", "filename": "FIR.pdf"}
             if state != "legacy":
                 record["original_file"] = {
@@ -38,12 +38,12 @@ def history(hc, mongo):
         seq = mongo.messages.count_documents({"conversation_id": cid}) + 1
         common = {"conversation_id": cid, "user_id": owner, "source": "ocr", "status": "completed",
                   "request_id": f"upload/{seq}", "created_at": now, "updated_at": now}
-        mongo.messages.insert_one({
+        mongo.messages.insert_one({"tenantId": "br",
             **common, "role": "user", "type": "file_upload", "sequence_number": seq,
             "references": {"ocr_document_id": ref}, "data": {"filename": "FIR.pdf"},
         })
         if result:
-            mongo.messages.insert_one({
+            mongo.messages.insert_one({"tenantId": "br",
                 **common, "role": "assistant", "type": "ocr_result", "sequence_number": seq + 1,
                 "references": {"ocr_document_id": ref, "job_id": ref},
             })

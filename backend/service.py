@@ -1,6 +1,7 @@
 
 """Chatbot business logic and integrations with RAG and local session storage."""
 
+from backend.tenancy import tenant_id
 from datetime import datetime, timezone
 from functools import lru_cache
 import json
@@ -180,7 +181,7 @@ def _generate_session_id() -> str:
 
 
 def _session_directory(user_id: str) -> Path:
-    return Path(get_settings().sessions_dir) / "users" / user_id
+    return Path(get_settings().sessions_dir) / "users" / user_id / tenant_id()
 
 
 def _session_path(user_id: str, session_id: str) -> Path:

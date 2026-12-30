@@ -76,8 +76,10 @@ async def get_cases(session: VoiceSession, page: int = 1, limit: int = 10) -> di
     return {"ok": True, "demo": True, "cases": items[start:start+limit], "page": page, "limit": limit, "total": len(items)}
 
 
-def failure(code: str) -> dict:
-    return {"ok": False, "code": code}
+def failure(code: str, **details) -> dict:
+    # Callers may attach only bounded, sanitized classification fields.
+    allowed = {"status", "category"}
+    return {"ok": False, "code": code, **{key: value for key, value in details.items() if key in allowed}}
 
 
 REGISTRY = {

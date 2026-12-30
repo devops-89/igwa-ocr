@@ -1,4 +1,5 @@
 """Owner-scoped batch lookups for one page of administrative history."""
+from backend.tenancy import tenant_id
 from bson import ObjectId
 
 from backend.history_view import HistoryView, _iso
@@ -19,7 +20,7 @@ class AdminView(HistoryView):
         refs = [m.get("references") or {} for m in messages]
         self.diaries = {}
         if self.cases:
-            scope = {"caseId": {"$in": list(self.cases)}, "deletedAt": None}
+            scope = {"caseId": {"$in": list(self.cases)}, "tenantId": tenant_id(), "deletedAt": None}
             fields = {key: 1 for key in (
                 "caseId", "contentRevision", "pdfRevision", "pdfUrl", "downloadUrl",
                 "diaryNo", "diaryDate", "createdAt", "isLocked",
@@ -34,12 +35,12 @@ class AdminView(HistoryView):
                 for d in db.case_diaries.find({**scope, "_id": {"$in": ids}}, fields):
                     self.diaries[d["caseId"], str(d["_id"])] = d
 
-        legacy = [{"caseDiaryId": str(d["_id"]), "$or": [
+        legacy = [{"caseId": d["caseId"], "caseDiaryId": str(d["_id"]), "$or": [
             {"updatedAt": None}, {"updatedAt": {"$gt": d["createdAt"]}}
         ]} for d in self.diaries.values() if d.get("createdAt") and not d.get("isLocked")
                   and "contentRevision" not in d and "pdfRevision" not in d]
         self.edited = set(db.case_diary_entries.distinct(
-            "caseDiaryId", {"deletedAt": None, "$or": legacy}
+            "caseDiaryId", {"tenantId": tenant_id(), "deletedAt": None, "$or": legacy}
         )) if legacy else set()
 
         keys = [d["document_id"] for d in [*docs, *refs] if d.get("document_id")]
@@ -50,7 +51,7 @@ class AdminView(HistoryView):
         self.links = {}
         if (keys or evidence_ids) and self.cases:
             records = db.evidences.find({
-                "caseId": {"$in": list(self.cases)}, "deletedAt": None,
+                "caseId": {"$in": list(self.cases)}, "tenantId": tenant_id(), "deletedAt": None,
                 "$or": [{"_id": {"$in": _ids(keys)}}, {"evidenceId": {"$in": keys + list(evidence_ids)}}],
             })
             for row in records:
@@ -90,7 +91,7 @@ class AdminView(HistoryView):
             return
         ids = {key for key, _ in required if isinstance(key, str) and key}
         records = self.repo.database.ocr_documents.find({
-            "document_id": {"$in": list(ids)}, "user_id": self.owner,
+            "document_id": {"$in": list(ids)}, "tenantId": tenant_id(), "user_id": self.owner,
             "conversation_id": str(doc["_id"]), "deleted_at": None, "status": "completed",
         }, {"_id": 0, "document_id": 1, "job_id": 1, "status": 1, "filename": 1,
             "isFir": 1, "ocr_data": 1, "metadata": 1, "metadata_status": 1, "message": 1})

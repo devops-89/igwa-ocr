@@ -90,9 +90,10 @@ class ToolExecutor:
             async with asyncio.timeout(self.timeout):
                 return await (handler or self.real).execute(name, args)
         except APIError as exc:
-            return failure(exc.detail["code"].upper())
+            return failure(exc.detail["code"].upper(), status=exc.status_code,
+                           category=_error_category(exc.status_code, exc.detail["code"]))
         except TimeoutError:
-            return failure("TOOL_TIMEOUT")
+            return failure("SERVICE_CONNECTIVITY_FAILURE", category="service_connectivity_failure")
         except Exception as exc:
             log("tool_failed", self.session.session_id, level=logging.ERROR, error_type=type(exc).__name__)
             return failure("TOOL_FAILED")
@@ -136,6 +137,27 @@ class ToolExecutor:
             return await asyncio.wait_for(REGISTRY[name][1](self.session, **args), self.timeout)
         except TimeoutError:
             return failure("TOOL_TIMEOUT")
+        except APIError as exc:
+            return failure(exc.detail["code"].upper(), status=exc.status_code,
+                           category=_error_category(exc.status_code, exc.detail["code"]))
         except Exception as exc:
             log("tool_failed", self.session.session_id, level=logging.ERROR, error_type=type(exc).__name__)
             return failure("TOOL_FAILED")
+
+
+def _error_category(status, code):
+    if code == "tenant_disabled":
+        return "tenant_disabled"
+    if status == 401:
+        return "token_expired" if code == "token_expired" else "invalid_token"
+    if status == 403:
+        return "permission_denied"
+    if status == 404:
+        return "resource_not_found"
+    if status == 422:
+        return "validation_failed"
+    if code == "service_connectivity_failure":
+        return "service_connectivity_failure"
+    if status and status >= 500:
+        return "backend_service_failure"
+    return "service_failure"

@@ -28,7 +28,7 @@ LEGAL_Q = "Explain Section 302 of the IPC in this FIR case."
 
 
 def make_token(user_id, *, secret=SECRET, exp_delta=3600, **claims):
-    payload = {"sub": str(user_id), "exp": datetime.now(timezone.utc) + timedelta(seconds=exp_delta), **claims}
+    payload = {"state": "bihar", "stateIsoCode": "br", "sub": str(user_id), "exp": datetime.now(timezone.utc) + timedelta(seconds=exp_delta), **claims}
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
@@ -50,7 +50,10 @@ def mongo(monkeypatch):
     else:
         database = mongomock.MongoClient(tz_aware=True)["igwa_test"]
     dbmod.override_database(database)
+    from backend.auth import AuthenticatedUser, actor
+    binding = actor.set(AuthenticatedUser("fixture", "bihar", "br"))
     yield database
+    actor.reset(binding)
     dbmod.override_database(None)
     if real_uri:
         assert database.name.startswith("igwa_test_")
@@ -62,7 +65,7 @@ def mongo(monkeypatch):
 def users(mongo):
     ids = {}
     for name in ("alice", "bob"):
-        res = mongo["users"].insert_one({"email": f"{name}@example.test", "status": "ACTIVE", "deletedAt": None,
+        res = mongo["users"].insert_one({"state": "bihar", "stateIsoCode": "br", "email": f"{name}@example.test", "status": "ACTIVE", "deletedAt": None,
                                          "tokenVersion": 3, "role": "USER"})
         ids[name] = res.inserted_id
     return ids
@@ -427,7 +430,7 @@ def test_sequence_uniqueness_is_enforced_by_index(mongo):
     doc = {"conversation_id": ObjectId(), "sequence_number": 1, "role": "user", "request_id": "a"}
     mongo["messages"].insert_one(dict(doc))
     with pytest.raises(DuplicateKeyError):
-        mongo["messages"].insert_one({**doc, "request_id": "b"})
+        mongo["messages"].insert_one({"tenantId": "br", **doc, "request_id": "b"})
 
 
 def test_openapi_documents_conversation_routes(hc):

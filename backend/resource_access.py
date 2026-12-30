@@ -1,4 +1,5 @@
 """Authorize optional Case Diary case and evidence references in chat."""
+from backend.tenancy import read_scope
 from bson import ObjectId
 
 from backend.db import db_errors, get_db
@@ -12,8 +13,8 @@ def _case_filter(user_id: str) -> dict:
     identities = [user_id, ObjectId(user_id)]
     access = [{"createdById": {"$in": identities}}]
     if user_id != _DEFAULT_USER_ID:
-        access.append({"createdById": None, "assignedToId": {"$in": identities}})
-    return {"deletedAt": None, "$or": access}
+        access.append({"createdById": None, "assignedToId": {"$in": identities}, "assignedById": {"$nin": identities}})
+    return {**read_scope(user_id), "deletedAt": None, "$or": access}
 
 
 def allowed_case_ids(user_id: str) -> list[str]:
@@ -40,7 +41,7 @@ def authorize_references(user_id: str, case_id: str | None, document_id: str | N
                 identities.append({"_id": ObjectId(document_id)})
             scope = case_id if case_id is not None else {"$in": allowed_case_ids(user_id)}
             matches = list(get_db()["evidences"].find(
-                {"caseId": scope, "deletedAt": None, "$or": identities}, {"caseId": 1}
+                {"caseId": scope, **read_scope(user_id), "deletedAt": None, "$or": identities}, {"caseId": 1}
             ).limit(2))
             if len(matches) != 1:
                 raise missing

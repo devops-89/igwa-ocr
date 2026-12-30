@@ -13,7 +13,9 @@ additionally pass ``backend.csrf.enforce``.
  
 import logging
 import re
-from dataclasses import dataclass
+from backend.tenancy import actor
+from backend import legacy_bihar
+from dataclasses import dataclass, replace
 
 import jwt
 from bson import ObjectId
@@ -38,8 +40,27 @@ ACTIVE_STATUS = "ACTIVE"
 @dataclass(frozen=True)
 class AuthenticatedUser:
     user_id: str  # str(users._id): the stable identifier used for all chat history
+    state: str
+    tenant_id: str
     role: str | None = None
     source: str = "bearer"
+    legacy: bool = False
+
+
+_STATES = {"br": ("bihar", "\u092c\u093f\u0939\u093e\u0930"),
+           "up": ("uttar pradesh", "\u0909\u0924\u094d\u0924\u0930 \u092a\u094d\u0930\u0926\u0947\u0936")}
+
+
+def identity(data: dict) -> tuple[str, str]:
+    code = data.get("stateIsoCode")
+    code = code.lower() if isinstance(code, str) and code.isascii() else None
+    state = data.get("state")
+    legacy = data.get("isoCode", code)
+    if (code not in _STATES or not isinstance(state, str)
+            or state.strip().casefold() not in _STATES[code]
+            or not isinstance(legacy, str) or legacy.lower() != code):
+        raise _unauthorized("invalid_tenant", "Refresh your access token or sign in again to verify your state.")
+    return _STATES[code][0], code
 
 
 def _unauthorized(code: str, message: str) -> APIError:
@@ -86,7 +107,7 @@ def _check_account(claims: dict) -> AuthenticatedUser:
         with timeout(settings.mongodb_timeout_ms / 1000):
             account = db.get_db()["users"].find_one(
                 {"_id": ObjectId(raw_id)},
-                {"status": 1, "deletedAt": 1, "tokenVersion": 1, "role": 1},
+                {**legacy_bihar.ACCOUNT_FIELDS, "role": 1},
             )
     except PyMongoError as exc:
         logger.error("User lookup failed: %s", db.failure_reason(exc))
@@ -101,7 +122,14 @@ def _check_account(claims: dict) -> AuthenticatedUser:
     ):
         raise _unauthorized("token_revoked", "The access token is no longer valid. Please sign in again.")
 
-    return AuthenticatedUser(user_id=str(account["_id"]), role=account.get("role"))
+    if legacy_bihar.legacy_account(claims, account, settings.jwt_token_version_claim):
+        return AuthenticatedUser(str(account["_id"]), "bihar", "br", role=account.get("role"), legacy=True)
+    state, code = identity(claims)
+    if any(item.get("tenantId", code) != code for item in (claims, account)):
+        raise _unauthorized("invalid_tenant", "Please sign in again.")
+    if identity(account) != (state, code):
+        raise _unauthorized("tenant_changed", "Your state assignment changed. Please sign in again.")
+    return AuthenticatedUser(str(account["_id"]), state, code, role=account.get("role"))
 
 
 _BEARER_HEADER = re.compile(r"Bearer +([A-Za-z0-9._~+/-]+=*)", re.IGNORECASE | re.ASCII)
@@ -140,7 +168,7 @@ def _authenticate(request: Request) -> AuthenticatedUser:
     token, source = extract_token(request)
     user = verify_access_token(token)
     csrf.enforce(request, cookie_auth=source == "cookie", user_id=user.user_id)
-    return AuthenticatedUser(user_id=user.user_id, role=user.role, source=source)
+    return replace(user, source=source)
 
 
 class AuthenticatedRoute(APIRoute):
@@ -151,7 +179,11 @@ class AuthenticatedRoute(APIRoute):
 
         async def authenticated(request: Request):
             request.state.chatbot_user = await run_in_threadpool(_authenticate, request)
-            return await handler(request)
+            binding = actor.set(request.state.chatbot_user)
+            try:
+                return await handler(request)
+            finally:
+                actor.reset(binding)
 
         return authenticated
 

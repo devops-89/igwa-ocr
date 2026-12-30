@@ -16,7 +16,7 @@ CHAT_PATHS = (f"{BASE}/",)
 def conversation(db, owner, **fields):
     oid = ObjectId()
     now = utcnow()
-    db.conversations.insert_one({
+    db.conversations.insert_one({"tenantId": "br",
         "_id": oid, "conversation_id": str(oid), "user_id": owner, "title": "New Conversation",
         "title_source": "auto", "is_deleted": False, "message_count": 0, "next_sequence": 1,
         "created_at": now, "updated_at": now, "last_message_at": None, **fields,
@@ -29,13 +29,13 @@ def ocr(db, owner, cid, *, filename="report.pdf", text="FIR lists a theft.", sta
     oid = str(uuid4())
     now = utcnow()
     sequence = HistoryRepo(db).allocate_sequences(owner, cid, 2)
-    db.ocr_documents.insert_one({
+    db.ocr_documents.insert_one({"tenantId": "br",
         "document_id": oid, "job_id": stored_job or oid, "conversation_id": str(stored_cid or cid),
         "user_id": stored_owner or owner, "filename": filename, "status": "completed",
         "ocr_data": {"full_text": text},
         "metadata_status": status, "metadata": {"fir_number": "metadata-marker"},
     })
-    base = {"conversation_id": cid, "user_id": owner, "source": "ocr", "status": "completed",
+    base = {"tenantId": "br", "conversation_id": cid, "user_id": owner, "source": "ocr", "status": "completed",
             "request_id": f"ocr/{oid}", "content": "", "created_at": now, "updated_at": now}
     db.messages.insert_many([
         {**base, "role": "user", "type": "file_upload", "sequence_number": sequence,

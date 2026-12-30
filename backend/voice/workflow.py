@@ -84,7 +84,7 @@ WORKFLOW_TOOLS = {
     "get_user_cases": (Pagination, "List the caller's cases newest first, including the total count."),
     "get_latest_diary": (CaseSelection, "Read the latest diary and whether progress can go into it or will roll over. A locked diary still allows new progress on the next diary."),
     "select_case": (CaseSelection, "Select an owned case after user disambiguation. Use newest only if requested."),
-    "generate_case_diary": (GenerateDiary, "Prepare a diary from the verified FIR and original application. Pass an explicitly requested number as fir_number, never as a correction. Include only explicit corrections and summary. Client approval is required."),
+    "generate_case_diary": (GenerateDiary, "Prepare a diary from the verified FIR and any available original application. Pass an explicitly requested number as fir_number, never as a correction. Include only explicit corrections and summary. Client approval is required."),
     "add_case_progress": (AddProgress, "Collect the user's exact factual details and prepare progress for explicit client approval. Requires an existing diary. The progress API automatically uses or creates the next applicable diary after locking. Do not generate a diary first."),
     "request_evidence_upload": (EvidenceUpload, "Open the evidence picker for an owned case. Copy only the user's "
                                 "explicit spoken description in its original language, preserving facts. Set "
@@ -122,7 +122,7 @@ def validate_fir_fields(payload):
     return None
 
 
-def fir_payload(document_id, document, corrections, *, supplied_application=None):
+def fir_payload(document_id, document, corrections, *, tenant=None, supplied_application=None):
     """Validate the same required fields for the status indicator and the write preview."""
     state = ocr_state(document)
     if state != "READY":
@@ -144,7 +144,8 @@ def fir_payload(document_id, document, corrections, *, supplied_application=None
     application = ocr_application(document)
     if not application and isinstance(supplied_application, str) and supplied_application.strip():
         application = {"found": True, "start_page": None, "end_page": None, "text": supplied_application}
-    if not application:
+    # Keep Bihar verbatim complaint gate. Diary validates the optional UP field.
+    if not application and tenant != "up":
         return None, {**failure("FIR_APPLICATION_REQUIRED"), "missing_fields": ["application"],
                       "document_id": document_id,
                       "message": "Provide and verify the verbatim original complaint/application before generating a diary."}
@@ -172,7 +173,9 @@ def approve_fir_payload(preview, edits):
 def diary_request(payload, *, summary=None):
     body = {alias: payload[key] for key, alias in DIARY_FIELDS.items()
             if payload[key] is not None or key == "case_number"}
-    body.update(application=payload["application"]["text"], summary=summary,
+    if payload["application"]:
+        body["application"] = payload["application"]["text"]
+    body.update(summary=summary,
                 conversation_id=payload["conversation_id"])
     if payload["legal_sections"]:
         body["legalSection"] = ", ".join(payload["legal_sections"])
@@ -181,9 +184,9 @@ def diary_request(payload, *, summary=None):
     return body
 
 
-def document_diagnostics(document_id, result):
+def document_diagnostics(document_id, result, *, tenant):
     state = ocr_state(result)
-    _, error = fir_payload(document_id, result, {})
+    _, error = fir_payload(document_id, result, {}, tenant=tenant)
     metadata = metadata_fields(result)
     data = result.get("ocr_data")
     pages = data.get("pages") if isinstance(data, dict) else None
@@ -347,7 +350,7 @@ class VoiceWorkflow:
         if not document or document.get("user_id", user.user_id) != user.user_id:
             return None, failure("OCR_DOCUMENT_NOT_FOUND")
         status = ocr_state(document)
-        details = document_diagnostics(document_id, document)
+        details = document_diagnostics(document_id, document, tenant=user.tenant_id)
         identity = fir_catalog.identity(document) if details["classification"] == "FIR" else {}
         error = details["diary_code"]
         verified = status == "READY" and not fir_classification_error(document)
@@ -434,7 +437,7 @@ class VoiceWorkflow:
             self.session.ocr_document_id = document_id
             if ocr_text_ready(result):
                 self.verified_document_id = document_id
-            self.emit("upload_completed", document_id=document_id, **document_diagnostics(document_id, result))
+            self.emit("upload_completed", document_id=document_id, **document_diagnostics(document_id, result, tenant=user.tenant_id))
         stop = monotonic() + self.settings.ocr_request_timeout
         announced = False
         while True:
@@ -443,7 +446,7 @@ class VoiceWorkflow:
                 async with self.lock:
                     if self.context.get("document_id") != document_id:
                         return failure("UPLOAD_REPLACED")
-                    diagnostics = document_diagnostics(document_id, result)
+                    diagnostics = document_diagnostics(document_id, result, tenant=user.tenant_id)
                     metadata = metadata_fields(result)
                     values = dict(ocr_status=status,
                                   fir_number=metadata.get("fir_number") if diagnostics["classification"] == "FIR" else None,
@@ -457,7 +460,7 @@ class VoiceWorkflow:
                     self.finish_upload(status, document_id=document_id, diagnostics=diagnostics)
                 return {"ok": status == "READY", "code": status}
             if not announced:
-                self.notice("ocr_processing", document_id=document_id, **document_diagnostics(document_id, result))
+                self.notice("ocr_processing", document_id=document_id, **document_diagnostics(document_id, result, tenant=user.tenant_id))
                 announced = True
             remaining = stop - monotonic()
             if remaining <= 0:
@@ -792,7 +795,8 @@ class VoiceWorkflow:
         corrections = {key: value for key, value in (args.get("corrections") or {}).items() if value is not None}
         narrative = (self.supplied_application[1] if self.supplied_application
                      and self.supplied_application[0] == document_id else None)
-        payload, error = fir_payload(document_id, document or {}, corrections, supplied_application=narrative)
+        payload, error = fir_payload(document_id, document or {}, corrections,
+                                     tenant=user.tenant_id, supplied_application=narrative)
         if error:
             return None, error
         cases = await run_in_threadpool(matching_cases, user.user_id, payload)
@@ -905,7 +909,8 @@ class VoiceWorkflow:
         if name == "generate_case_diary":
             preview = dict(body)
         identifier = str(uuid4())
-        self.pending = {"id": identifier, "name": name, "path": path, "body": body, "case_id": case_id,
+        self.pending = {"actor": (user.user_id, user.tenant_id, self.access.conversation_id),
+                        "id": identifier, "name": name, "path": path, "body": body, "case_id": case_id,
                         "expires": monotonic() + 90, "args": args}
         fields = {"verified_document_id": body["fir_document"]} if name == "generate_case_diary" else {}
         self.emit("confirmation_required", confirmation_id=identifier, operation=name, preview=preview,
@@ -928,6 +933,8 @@ class VoiceWorkflow:
             if payload is not None and name != "generate_case_diary":
                 return name, failure("CONFIRMATION_INVALID")
             user = await self.access.authorize()
+            if action["actor"] != (user.user_id, user.tenant_id, self.access.conversation_id):
+                return name, failure("CONFIRMATION_INVALID")
             case_id = action["case_id"]
             if case_id:
                 await run_in_threadpool(authorize_references, user.user_id, case_id)
@@ -996,8 +1003,27 @@ class VoiceWorkflow:
         try:
             upstream = await api_client.request("POST", self.settings.diary_api_base_url, path, self.access.token,
                                                 body=body, timeout=self.settings.diary_request_timeout)
+        except APIError as exc:
+            if isinstance(exc.__cause__, (httpx.ReadTimeout, httpx.WriteTimeout)):
+                return failure("WRITE_OUTCOME_UNKNOWN")
+            code = exc.detail["code"]
+            if exc.status_code in (401, 403, 404, 422) or code == "service_connectivity_failure" or exc.status_code >= 500:
+                category = ("tenant_disabled" if code == "tenant_disabled" else
+                            "token_expired" if code == "token_expired" else
+                            "invalid_token" if exc.status_code == 401 else
+                            "permission_denied" if exc.status_code == 403 else
+                            "resource_not_found" if exc.status_code == 404 else
+                            "validation_failed" if exc.status_code == 422 else
+                            "service_connectivity_failure" if code == "service_connectivity_failure" else
+                            "backend_service_failure")
+                return failure(code.upper(), status=exc.status_code, category=category)
+            return failure("WRITE_OUTCOME_UNKNOWN")
+        except TimeoutError:
+            # The overall deadline can expire after Diary committed the write.
+            return failure("WRITE_OUTCOME_UNKNOWN")
+        except httpx.TransportError:
+            return failure("SERVICE_CONNECTIVITY_FAILURE", category="service_connectivity_failure")
         except Exception:
-            # A transport error or failed response can occur after the service committed.
             return failure("WRITE_OUTCOME_UNKNOWN")
         finally:
             api_client.tool_context.reset(trace)

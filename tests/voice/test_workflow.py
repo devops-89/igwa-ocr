@@ -184,17 +184,32 @@ def test_locked_diary_progress_approval_uses_case_progress_and_new_pdf(flow, mon
 
 
 @pytest.fixture
-def flow(voice, mongo, monkeypatch):
+def flow(voice, mongo, monkeypatch, request):
     client, _ = voice
-    user = AuthenticatedUser(str(client.users["alice"]))
+    user = AuthenticatedUser(str(client.users["alice"]), "bihar", "br")
     token = make_token(client.users["alice"], tokenVersion=3)
+    legacy = getattr(request, "param", False)
+    if legacy:
+        import jwt
+        import time
+        from backend.auth import actor, verify_access_token
+        from tests.test_chat_history import SECRET
+        monkeypatch.setenv("IGWA_LEGACY_BIHAR_USER_IDS", user.user_id)
+        mongo.users.update_one({"_id": client.users["alice"]}, {"$unset": {"state": "", "stateIsoCode": ""}})
+        token = jwt.encode(dict(sub=user.user_id, exp=int(time.time())+300, tokenVersion=3), SECRET)
+        user = verify_access_token(token)
+        assert user.legacy
+        actor.set(user)
     cid = str(transcript_service.open_conversation(user, None)["_id"])
-    case = str(mongo.cases.insert_one({
+    if legacy:
+        mongo.conversations.update_one({"_id": ObjectId(cid)}, {"$unset": {"tenantId": ""}})
+    case = str(mongo.cases.insert_one({"tenantId": "br",
         "createdById": user.user_id, "firNumber": "42/2026", "policeStation": "Station", "district": "District",
     }).inserted_id)
-    other = str(mongo.cases.insert_one({"createdById": str(client.users["bob"])}).inserted_id)
+    other = str(mongo.cases.insert_one({"tenantId": "br", "createdById": str(client.users["bob"])}).inserted_id)
     diary = str(ObjectId())
     doc = "a55ce045-74b6-4da2-b60d-c90ef25ed730"
+    mongo.ocr_documents.insert_one({"user_id": user.user_id, "tenantId": "br", "conversation_id": cid, "document_id": doc})
     foreign = "b55ce045-74b6-4da2-b60d-c90ef25ed730"
     metadata = {"fir_number": "42/2026", "fir_date": "2026-12-06", "complainant_name": "Fixture complainant",
                 "police_station": "Station", "district": "District",
@@ -261,6 +276,7 @@ def flow(voice, mongo, monkeypatch):
     "সাক্ষীর বক্তব্য নথিভুক্ত করা হয়েছে।",
 ])
 @pytest.mark.parametrize("lock_error", [None, "timeout", "failed"])
+@pytest.mark.parametrize("flow", [False, True], indirect=True, ids=["modern", "legacy"])
 def test_upload_fir_diary_progress_and_confirmed_lock(flow, progress, mongo, lock_error):
     user, cid, case, other, doc, foreign, state, requests, events, build = flow
     orchestration, tool = build()
@@ -328,6 +344,62 @@ def test_upload_fir_diary_progress_and_confirmed_lock(flow, progress, mongo, loc
         assert mongo.voice_workflow_requests.count_documents({"result.ok": True}) == 3
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(("status", "code", "expected", "category"), [
+    (401, "token_expired", "TOKEN_EXPIRED", "token_expired"),
+    (401, "invalid_token", "INVALID_TOKEN", "invalid_token"),
+    (403, "tenant_disabled", "TENANT_DISABLED", "tenant_disabled"),
+    (403, "permission_denied", "PERMISSION_DENIED", "permission_denied"),
+    (404, "resource_not_found", "RESOURCE_NOT_FOUND", "resource_not_found"),
+    (422, "validation_failed", "VALIDATION_FAILED", "validation_failed"),
+    (503, "diary_service_unavailable", "DIARY_SERVICE_UNAVAILABLE", "backend_service_failure"),
+])
+def test_workflow_confirm_preserves_downstream_error_classification(flow, monkeypatch, status, code, expected, category):
+    from backend.service import APIError
+
+    _, _, _, _, doc, _, state, _, events, build = flow
+    orchestration, tool = build()
+
+    original = workflow.api_client.request
+
+    async def fail(method, base, path, *args, **kwargs):
+        if method != "POST" or path != "/python/api/process-fir-payload":
+            return await original(method, base, path, *args, **kwargs)
+        raise APIError(status, code, "sanitized fixture")
+
+    monkeypatch.setattr(workflow.api_client, "request", fail)
+
+    async def run():
+        state["ocr_status"] = "completed"
+        assert (await orchestration.uploaded(doc))["ok"]
+        # The first confirmation prepares a diary write. Its simulated failure is classified too.
+        prepared = await tool.execute("generate", "generate_case_diary", {})
+        assert prepared["code"] == "CONFIRMATION_REQUIRED"
+        operation, result = await orchestration.confirm(events[-1][1]["confirmation_id"], True)
+        assert operation == "generate_case_diary"
+        assert result["code"] == expected and result["category"] == category and result["status"] == status
+
+    asyncio.run(run())
+
+
+def test_up_optional_application_does_not_override_classification_or_allow_edits():
+    doc = "431bc4c9-43e4-43e4-a27c-122ba637eae2"
+    record = dict(status="completed", metadata_status="completed", isFir=True,
+                  ocr_data={"full_text": "FIR body only"},
+                  metadata=dict(fir_number="42", district="District", police_station="Station",
+                                fir_date="2026-12-01", complainant_name="Name",
+                                application={"found": False, "text": ""}))
+    assert workflow.document_diagnostics(doc, record, tenant="up")["diary_eligible"]
+    assert workflow.document_diagnostics(doc, record, tenant="br")["diary_code"] == "FIR_APPLICATION_REQUIRED"
+    preview, error = workflow.fir_payload(doc, record, {}, tenant="up")
+    assert not error and preview["application"] is None
+    assert "application" not in workflow.diary_request(dict(preview, conversation_id="test"))
+    _, error = workflow.approve_fir_payload(preview, {"application": {"found": True, "text": "edit"}})
+    assert error["code"] == "FIR_METADATA_INVALID"
+    record["isFir"] = False
+    record["metadata"]["document_type"] = "APPLICATION"
+    assert not workflow.document_diagnostics(doc, record, tenant="up")["diary_eligible"]
 
 
 @pytest.mark.parametrize("application", [None, {"found": False}, {"found": True, "text": None}, {"found": True, "text": "  "}])
@@ -505,7 +577,7 @@ def test_document_classification_separates_ocr_readiness_from_diary_fields(flow,
     asyncio.run(run())
 
 
-def test_websocket_upload_notification_and_native_call_id(voice, monkeypatch):
+def test_websocket_upload_notification_and_native_call_id(voice, monkeypatch, mongo):
     client, _ = voice
     monkeypatch.setenv("VOICE_ENABLE_REAL_READ_TOOLS", "true")
     get_settings.cache_clear()
@@ -537,6 +609,8 @@ def test_websocket_upload_notification_and_native_call_id(voice, monkeypatch):
     with client.websocket_connect(LIVE, headers=client.alice) as socket:
         socket.send_json({"type": "session.start"})
         active_conversation = receive_until(socket, "session.started")["conversation_id"]
+        mongo.ocr_documents.insert_one({"tenantId": "br", "user_id": str(client.users["alice"]),
+                                         "conversation_id": active_conversation, "document_id": doc})
         upload = receive_until(socket, "upload_required")
         assert upload["path"] == "/python/ocr/upload"
         socket.send_json({"type": "upload_completed", "document_id": doc})
@@ -646,7 +720,7 @@ def test_pending_metadata_and_missing_fir_fields(flow, monkeypatch):
 
 def test_workflow_case_selection_requires_disambiguation(flow, mongo, monkeypatch):
     user, _, case, _, _, _, _, _, events, build = flow
-    second = str(mongo.cases.insert_one({"createdById": user.user_id}).inserted_id)
+    second = str(mongo.cases.insert_one({"tenantId": "br", "createdById": user.user_id}).inserted_id)
     orchestration, tool = build()
 
     async def list_cases(base, path, token, params=None):

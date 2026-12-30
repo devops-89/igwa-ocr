@@ -33,7 +33,7 @@ def test_business_routes_authenticate_before_parsing_or_using_resources(hc, meth
 
 @pytest.mark.parametrize("overrides", [{"sub": None}, {"sub": 123}, {"exp": "9999999999"}, {"exp": True}])
 def test_required_jwt_claim_types(hc, overrides):
-    claims = {"sub": str(hc.users["alice"]), "exp": 9999999999, **overrides}
+    claims = {"state": "bihar", "stateIsoCode": "br", "sub": str(hc.users["alice"]), "exp": 9999999999, **overrides}
     token = jwt.encode(claims, SECRET, algorithm="HS256")
     assert hc.get("/python/chat/conversations", headers={"Authorization": f"Bearer {token}"}).status_code == 401
 
@@ -47,7 +47,7 @@ def test_diary_jwt_configuration_verifies_type_issuer_audience_and_other_claims(
     }.items():
         monkeypatch.setenv(key, value)
     get_settings.cache_clear()
-    claims = {"sub": str(hc.users["alice"]), "exp": 9999999999, "iat": 1700000000,
+    claims = {"state": "bihar", "stateIsoCode": "br", "sub": str(hc.users["alice"]), "exp": 9999999999, "iat": 1700000000,
               "iss": "igwa-test", "aud": "igwa-chat", "kind": "access"}
 
     def status(payload):
@@ -82,7 +82,7 @@ def test_ownerless_legacy_records_and_client_user_ids_cannot_grant_access(hc, mo
     root = Path(get_settings().sessions_dir)
     root.mkdir()
     (root / "old.json").write_text('{"source":"private legacy content"}', encoding="utf-8")
-    missing_owner = mongo["conversations"].insert_one({"is_deleted": False}).inserted_id
+    missing_owner = mongo["conversations"].insert_one({"tenantId": "br", "is_deleted": False}).inserted_id
     assert hc.get(f"/python/chat/conversations/{missing_owner}", headers=hc.alice).status_code == 404
     assert chat(hc, hc.alice, user_id=str(hc.users["bob"])).status_code == 422
     assert hc.get("/python/chat/conversations", headers={
@@ -100,8 +100,8 @@ def test_ownerless_legacy_records_and_client_user_ids_cannot_grant_access(hc, mo
 
 def test_case_and_evidence_references_scope_chat_and_recheck_access(hc, mongo, monkeypatch):
     alice_id, bob_id = hc.users["alice"], hc.users["bob"]
-    case = mongo["cases"].insert_one({"createdById": alice_id, "assignedToId": bob_id}).inserted_id
-    evidence = mongo["evidences"].insert_one({
+    case = mongo["cases"].insert_one({"tenantId": "br", "createdById": alice_id, "assignedToId": bob_id}).inserted_id
+    evidence = mongo["evidences"].insert_one({"tenantId": "br",
         "caseId": str(case), "evidenceId": "EVD-123", "localPath": "private/FIR.pdf",
     }).inserted_id
     cid = str(case)

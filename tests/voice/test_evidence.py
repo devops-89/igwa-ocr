@@ -25,7 +25,7 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
     monkeypatch.setenv("VOICE_ENABLE_WORKFLOW_WRITES", "true")
     get_settings.cache_clear()
     owner = str(client.users["alice"])
-    case = str(mongo.cases.insert_one({"createdById": owner}).inserted_id)
+    case = str(mongo.cases.insert_one({"tenantId": "br", "createdById": owner}).inserted_id)
     diary_id = str(ObjectId())
     details = {"diary_id": diary_id, "diaryNo": "01", "isDiaryLocked": False}
     cid = None
@@ -97,7 +97,7 @@ def test_native_evidence_upload_status_and_dashboard_proxy(browser, mongo, monke
         references.extend({"caseId": case, "evidenceId": f"Evidence/{index}", "diaryId": diary_id,
                            "uploadedById": owner, "originalFilename": part[0], "evidenceCategory": part[3],
                            "url": "https://example.test/private?signature=fixture"} for index, part in enumerate(parts))
-        mongo.messages.insert_one({
+        mongo.messages.insert_one({"tenantId": "br",
             "conversation_id": ObjectId(cid), "user_id": owner, "type": "evidence_added", "role": "assistant",
             "source": "case_diary", "status": "completed", "content": "Evidence recorded.",
             "references": {"case_id": case, "diary_id": diary_id},

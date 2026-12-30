@@ -1,4 +1,6 @@
 """Read-only history inspection. The authenticated actor never becomes the owner."""
+from backend.tenancy import tenant_id
+from backend.auth import identity
 from uuid import UUID, uuid4
 from collections import defaultdict, deque
 from threading import Lock
@@ -79,7 +81,7 @@ def target_owner(request: Request,
     with db_errors():
         # Check uniqueness before filtering out inactive or deleted accounts.
         matches = list(get_db().users.find(
-            {"identityId": str(identity_id)}, {"_id": 1, "status": 1, "deletedAt": 1}
+            {"identityId": str(identity_id)}, {"_id": 1, "status": 1, "deletedAt": 1, "state": 1, "stateIsoCode": 1}
         ).limit(2))
     if len(matches) != 1:
         raise APIError(404, "user_not_found", "User not found.")
@@ -87,7 +89,13 @@ def target_owner(request: Request,
     request.state.admin_history_target_id = str(target["_id"])
     if target.get("deletedAt") is not None or target.get("status") != ACTIVE_STATUS:
         raise APIError(404, "user_not_found", "User not found.")
-    return AuthenticatedUser(request.state.admin_history_target_id, source="admin_history")
+    try:
+        state, code = identity(target)
+    except APIError:
+        raise APIError(404, "user_not_found", "User not found.") from None
+    if code != admin.tenant_id:
+        raise APIError(404, "user_not_found", "User not found.")
+    return AuthenticatedUser(request.state.admin_history_target_id, state, code, source="admin_history")
 
 
 router = APIRouter(prefix="/chat/admin/user/{identityId}/conversations", tags=["admin history"],
@@ -130,7 +138,7 @@ def _with_requests(repo, uid, cid, answers):
     keys = [a["request_id"] for a in answers if a.get("request_id")]
     previous = [a["sequence_number"] - 1 for a in answers if not a.get("request_id")]
     requests = repo.messages.find({
-        "conversation_id": cid, "user_id": uid, "role": "user", "status": "completed",
+        "conversation_id": cid, "tenantId": tenant_id(), "user_id": uid, "role": "user", "status": "completed",
         "$or": [{"request_id": {"$in": keys}}, {"sequence_number": {"$in": previous}}],
     }).limit(len(answers))
     return sorted([*requests, *answers], key=lambda m: m["sequence_number"])

@@ -106,11 +106,11 @@ def test_model_failure_id_and_unmodified_request_recovery(hc, monkeypatch):
 
 def test_authorized_late_association_preserves_existing_links(hc, mongo):
     alice = str(hc.users["alice"])
-    case_a = mongo["cases"].insert_one({"createdById": alice}).inserted_id
-    case_b = mongo["cases"].insert_one({"createdById": alice}).inserted_id
-    private_case = mongo["cases"].insert_one({"createdById": str(hc.users["bob"])}).inserted_id
-    document = mongo["evidences"].insert_one({"caseId": str(case_a)}).inserted_id
-    second_document = mongo["evidences"].insert_one({"caseId": str(case_a)}).inserted_id
+    case_a = mongo["cases"].insert_one({"tenantId": "br", "createdById": alice}).inserted_id
+    case_b = mongo["cases"].insert_one({"tenantId": "br", "createdById": alice}).inserted_id
+    private_case = mongo["cases"].insert_one({"tenantId": "br", "createdById": str(hc.users["bob"])}).inserted_id
+    document = mongo["evidences"].insert_one({"tenantId": "br", "caseId": str(case_a)}).inserted_id
+    second_document = mongo["evidences"].insert_one({"tenantId": "br", "caseId": str(case_a)}).inserted_id
     cid = hc.post(CHAT_PATHS[0], headers=hc.alice, json={"query": LEGAL_Q}).json()["conversation_id"]
     payload = {"query": LEGAL_Q, "conversation_id": cid}
     assert hc.post(CHAT_PATHS[0], headers=hc.alice, json={**payload, "case_id": str(private_case)}).status_code == 404
@@ -130,7 +130,7 @@ def test_extended_timeline_and_historical_rows_are_readable_after_app_restart(hc
     clock = datetime(2025, 1, 1, tzinfo=timezone.utc)
     date = [clock]
     monkeypatch.setattr("backend.history_repo.utcnow", lambda: date[0])
-    owner = AuthenticatedUser(str(hc.users["alice"]))
+    owner = AuthenticatedUser(str(hc.users["alice"]), "bihar", "br")
     ocr = TimelineEvent(role="assistant", type="ocr_result", source="ocr", status="completed",
                         content="Private module display", data={"pages": 2}, references={"ocr_id": "stored-id"})
     first = record_event(owner, None, ocr, operation_id="upload-1")
@@ -158,7 +158,7 @@ def test_extended_timeline_and_historical_rows_are_readable_after_app_restart(hc
         detail = restarted.get(f"{BASE}/conversations/{cid}", headers=hc.alice).json()["data"]
         assert detail["last_message_at"].startswith("2025-01-02") and detail["message_count"] == 3
     with pytest.raises(APIError) as forbidden:
-        record_event(AuthenticatedUser(str(hc.users["bob"])), cid, ocr, operation_id="bad")
+        record_event(AuthenticatedUser(str(hc.users["bob"]), "bihar", "br"), cid, ocr, operation_id="bad")
     assert forbidden.value.status_code == 404
 
 

@@ -193,7 +193,7 @@ def test_ocr_binding_is_atomic_and_conversation_scoped(flutter, mongo, monkeypat
             (first, "alice", cid, None), (second, "alice", cid, None), (foreign, "bob", cid, None),
             (wrong_conversation, "alice", str(ObjectId()), None), (deleted, "alice", cid, "deleted"),
         ]:
-            mongo.ocr_documents.insert_one({"document_id": doc, "user_id": str(client.users[owner]),
+            mongo.ocr_documents.insert_one({"tenantId": "br", "document_id": doc, "user_id": str(client.users[owner]),
                                             "conversation_id": conversation, "status": "completed",
                                             "metadata_status": "pending", "filename": "report.pdf",
                                             "deleted_at": deleted_at})
@@ -220,7 +220,7 @@ def test_ocr_binding_is_atomic_and_conversation_scoped(flutter, mongo, monkeypat
 def test_ocr_pages_preserve_text_beyond_http_limit(mongo):
     owner, cid, doc = str(ObjectId()), str(ObjectId()), str(uuid4())
     original = "अ" * 2_050_000 + "\nFinal page, exact text."
-    mongo.ocr_documents.insert_one({"document_id": doc, "user_id": owner, "conversation_id": cid,
+    mongo.ocr_documents.insert_one({"tenantId": "br", "document_id": doc, "user_id": owner, "conversation_id": cid,
                                     "status": "completed", "metadata_status": "pending",
                                     "ocr_data": {"full_text": original}})
     access = RealReads(None, "", owner, cid, session=VoiceSession("en", attached_ocr_ids=(doc,)))

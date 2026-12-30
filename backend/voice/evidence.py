@@ -1,5 +1,6 @@
 ﻿"""Conversation-scoped evidence upload receipts verified against the Diary API."""
 
+from backend.tenancy import read_scope
 from datetime import timedelta
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -38,7 +39,7 @@ def create_request(user, conversation_id, case_id, *, description=None, evidence
         doc = resolve_conversation(repo, user, conversation_id)
         if doc.get("case_id") not in (None, case_id):
             raise APIError(409, "workflow_conflict", "The conversation is linked to a different case.")
-        scope = {"_id": doc["_id"], "user_id": user.user_id, "is_deleted": False}
+        scope = {"_id": doc["_id"], **read_scope(user.user_id), "user_id": user.user_id, "is_deleted": False}
         key = "voice_workflow.evidence_upload"
         now = utcnow()
         state = {"request_id": str(uuid4()), "case_id": case_id, "status": "pending",
@@ -72,7 +73,7 @@ def update_request(user, conversation_id, request_id, statuses, **fields):
             # The officer may have edited or removed the draft before submitting.
             changes["$unset"] = {f"{key}.description": "", f"{key}.evidence_category": ""}
         return bool(repo.conversations.update_one(
-            {"_id": doc["_id"], "user_id": user.user_id, "is_deleted": False,
+            {"_id": doc["_id"], **read_scope(user.user_id), "user_id": user.user_id, "is_deleted": False,
              f"{key}.request_id": request_id, f"{key}.status": {"$in": statuses}},
             changes,
         ).matched_count)
@@ -83,7 +84,7 @@ def recorded_batch(user, conversation_id, state, evidence_ids):
     with db_errors():
         repo = _repo()
         doc = resolve_conversation(repo, user, conversation_id)
-        query = {"conversation_id": doc["_id"], "user_id": user.user_id, "source": "case_diary",
+        query = {"conversation_id": doc["_id"], **read_scope(user.user_id), "user_id": user.user_id, "source": "case_diary",
                  "type": "evidence_added", "status": "completed", "references.case_id": state["case_id"],
                  "created_at": {"$gte": state["requested_at"]},
                  "sequence_number": {"$gte": state["first_sequence"]}, "data.evidence.evidence_id": evidence_ids[0]}

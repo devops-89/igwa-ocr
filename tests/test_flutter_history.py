@@ -22,25 +22,25 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
     case_url = f"{blob}/cases/fir-05-case.pdf"
     url = f"{blob}/diaries/fir-05-current.pdf"
     evidence_url = f"{blob}/evidences/photo-upload-id.jpg"
-    case = mongo.cases.insert_one({"createdById": owner, "title": {"en": "Case"},
+    case = mongo.cases.insert_one({"tenantId": "br", "createdById": owner, "title": {"en": "Case"},
                                    "firNumber": "FIR/05", "legalSections": "BNS 103", "casePdfUrl": case_url}).inserted_id
     case_id = str(case)
-    diary = mongo.case_diaries.insert_one({"caseId": case_id, "diaryNo": 1, "contentRevision": 3,
+    diary = mongo.case_diaries.insert_one({"tenantId": "br", "caseId": case_id, "diaryNo": 1, "contentRevision": 3,
                                           "pdfRevision": 3, "pdfUrl": url}).inserted_id
     old_url = f"https://diary.example.test/python/api/download-pdf/{diary}?v=2"
     at = datetime(2026, 12, 4, 5, 8, 10, tzinfo=timezone.utc)
-    oid = mongo.conversations.insert_one({
+    oid = mongo.conversations.insert_one({"tenantId": "br",
         "user_id": owner, "case_id": case_id, "title": "Case", "is_deleted": False,
         "created_at": at, "updated_at": at, "last_message_at": at,
     }).inserted_id
     cid = str(oid)
     refs = {"case_id": case_id, "diary_id": str(diary)}
-    mongo.ocr_documents.insert_one({
+    mongo.ocr_documents.insert_one({"tenantId": "br",
         "document_id": "doc", "job_id": "job", "user_id": owner, "conversation_id": cid,
         "status": "completed", "filename": "FIR.pdf", "isFir": True,
         "ocr_data": {"pages": [{"page_number": 1, "text": "FIR"}], "full_text": "FIR"},
     })
-    evidence = mongo.evidences.insert_one({
+    evidence = mongo.evidences.insert_one({"tenantId": "br",
         "caseId": case_id, "diaryId": str(diary), "evidenceId": "EVD-1",
         "evidenceCategory": "PHOTOGRAPH", "originalFilename": "photo.jpg", "localPath": "private/path",
         "blobUrl": evidence_url, "url": "https://diary.example.test/old-evidence-url",
@@ -53,7 +53,7 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
         ("evidence_added", {"evidence": [{"evidence_id": "EVD-1"}]}, refs,
          {"files": [{"filename": "photo.jpg", "category": "PHOTOGRAPH"}]}),
     ]):
-        common = {"user_id": owner, "conversation_id": oid, "request_id": str(n),
+        common = {"tenantId": "br","user_id": owner, "conversation_id": oid, "request_id": str(n),
                   "created_at": at, "updated_at": at, "status": "completed", "source": "case_diary"}
         mongo.messages.insert_many([
             {**common, "role": "user", "type": "text", "data": submitted,
@@ -129,7 +129,7 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
     for locked in (False, True):
         mongo.case_diaries.update_one({"_id": diary}, {"$set": {"isLocked": locked}})
         if locked:
-            mongo.case_diaries.insert_one({"caseId": case_id, "diaryNo": 2, "isLocked": False})
+            mongo.case_diaries.insert_one({"tenantId": "br", "caseId": case_id, "diaryNo": 2, "isLocked": False})
         turns = hc.get(f"{ROOT}/{cid}/messages", headers=hc.alice).json()["data"]["turns"]
         for turn in turns:
             if turn["action"] in ("create_case_diary", "case_progress", "upload_evidence"):
@@ -147,10 +147,10 @@ def test_flutter_history_envelopes(hc, mongo, monkeypatch):
 
 def test_conversation_list_batches_owned_fir_metadata(hc, mongo, monkeypatch):
     owner = str(hc.users["alice"])
-    case_id = str(mongo.cases.insert_one({"createdById": owner, "firNumber": "FIR 05/26"}).inserted_id)
+    case_id = str(mongo.cases.insert_one({"tenantId": "br", "createdById": owner, "firNumber": "FIR 05/26"}).inserted_id)
     now = datetime(2026, 12, 4, tzinfo=timezone.utc)
     case_chat, other_case_chat, query_chat = mongo.conversations.insert_many([
-        {"user_id": owner, "case_id": association, "title": "My chat title", "is_deleted": False,
+        {"tenantId": "br", "user_id": owner, "case_id": association, "title": "My chat title", "is_deleted": False,
          "created_at": now, "updated_at": now, "last_message_at": now}
         for association in (case_id, case_id, None)
     ]).inserted_ids
@@ -166,13 +166,13 @@ def test_conversation_list_batches_owned_fir_metadata(hc, mongo, monkeypatch):
     ]
     for sequence, (conversation, stored_conversation, document_owner, metadata, is_fir) in enumerate(uploads):
         document_id = f"document-{sequence}"
-        mongo.messages.insert_one({
+        mongo.messages.insert_one({"tenantId": "br",
             "conversation_id": conversation, "user_id": owner, "role": "assistant", "source": "ocr",
             "type": "ocr_result", "status": "completed", "sequence_number": sequence,
             "request_id": f"ocr/{document_id}",
             "references": {"ocr_document_id": document_id, "job_id": document_id},
         })
-        mongo.ocr_documents.insert_one({
+        mongo.ocr_documents.insert_one({"tenantId": "br",
             "document_id": document_id, "job_id": document_id, "user_id": document_owner,
             "conversation_id": str(stored_conversation), "status": "completed", "isFir": is_fir,
             "metadata": metadata,
@@ -216,8 +216,8 @@ def test_production_lock_history(hc, mongo):
     at = datetime(2026, 12, 23, 12, 43, 7, 111000, tzinfo=timezone.utc)
     blob = "https://test.public.blob.vercel-storage.com"
     case_url = f"{blob}/cases/case.pdf"
-    mongo.cases.insert_one({"_id": case, "createdById": owner, "casePdfUrl": case_url})
-    mongo.conversations.insert_one({
+    mongo.cases.insert_one({"tenantId": "br", "_id": case, "createdById": owner, "casePdfUrl": case_url})
+    mongo.conversations.insert_one({"tenantId": "br",
         "_id": cid, "case_id": str(case), "user_id": owner, "title": "Case", "is_deleted": False,
         "created_at": at, "updated_at": at, "last_message_at": at,
     })
@@ -225,12 +225,12 @@ def test_production_lock_history(hc, mongo):
         # The older pair exercises BSON references and is inserted out of order.
         case_ref, diary_ref = (str(case), str(did)) if number == 2 else (case, did)
         pdf = f"{blob}/diaries/{number}.pdf"
-        mongo.case_diaries.insert_one({
+        mongo.case_diaries.insert_one({"tenantId": "br",
             "_id": did, "caseId": case_ref, "diaryNo": number, "isLocked": True, "status": "LOCKED",
             "createdById": owner if number == 2 else ObjectId(owner), "pdfUrl": pdf, "downloadUrl": pdf,
             "contentRevision": 6, "pdfRevision": 6, "deletedAt": None,
         })
-        common = {
+        common = {"tenantId": "br",
             "conversation_id": cid, "user_id": owner, "source": "case_diary", "status": "completed",
             "request_id": f"case_diary/lock/{did}", "created_at": at,
             "references": {"case_id": case_ref, "diary_id": diary_ref},

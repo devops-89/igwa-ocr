@@ -156,6 +156,7 @@ async def owned(request, conversation_id, *, write=False):
     if not ObjectId.is_valid(conversation_id):
         raise APIError(404, "conversation_not_found", "Conversation not found.")
     user = await run_sync(auth._authenticate, request)
+    auth.actor.set(user)
     conversation = await run_sync(transcript_service.open_conversation, user, conversation_id)
     if str(conversation["_id"]) != conversation_id:
         raise APIError(404, "conversation_not_found", "Conversation not found.")
@@ -168,14 +169,13 @@ async def upstream(method, base, path, *, token=None, timeout=5, **kwargs):
         async with asyncio.timeout(timeout):
             async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=timeout) as client:
                 return await client.request(method, service_origin(base) + path, headers=headers, **kwargs)
-    except (TimeoutError, httpx.HTTPError) as exc:
-        raise APIError(503, "service_unavailable", "The service did not complete the request.") from exc
+    except (TimeoutError, httpx.TransportError) as exc:
+        raise APIError(503, "service_connectivity_failure", "The service could not be reached.") from exc
 
 
 def json_result(response):
     if not response.is_success:
-        raise APIError(response.status_code if 400 <= response.status_code <= 599 else 502,
-                       "upstream_http_error", "The service rejected the request.")
+        raise api_client.classify_downstream_error(response.status_code, response.content)
     try:
         result = response.json()
         if not isinstance(result, dict):
@@ -285,7 +285,7 @@ async def evidence_upload(request: Request, conversation_id: str, case_id: str, 
     settings = get_settings()
     if not settings.workflow_writes_enabled:
         raise APIError(403, "write_disabled", "Evidence writes are disabled.")
-    user = auth.AuthenticatedUser(conversation["user_id"])
+    user = auth.actor.get()
     await run_sync(authorize_references, user.user_id, case_id)
     state = evidence.active_request(conversation)
     if (state.get("request_id") != request_id or state["case_id"] != case_id
@@ -400,10 +400,10 @@ async def document(request: Request, conversation_id: str, document_id: str):
     if (not canonical_uuid(document_id) or saved.get("document_id") != document_id
             or saved.get("ocr_status") not in ("processing", "READY", "UNSUPPORTED_DOCUMENT", "OCR_METADATA_UNAVAILABLE")):
         raise APIError(404, "document_not_ready", "Verified OCR is unavailable.")
-    source = conversation_id
-    if saved.get("fir_retrieved"):
-        record = await run_sync(fir_catalog.owned_record, conversation["user_id"], document_id)
-        source = record.get("conversation_id")
+    record = await run_sync(fir_catalog.owned_record, conversation["user_id"], document_id)
+    source = record.get("conversation_id")
+    if not saved.get("fir_retrieved") and source != conversation_id:
+        raise APIError(404, "document_not_ready", "Verified OCR is unavailable.")
     result = json_result(await upstream("GET", get_settings().ocr_api_base_url,
                                        f"/python/ocr/{document_id}", token=token, timeout=15))
     if (result.get("success") is not True or result.get("document_id") != document_id
@@ -411,5 +411,5 @@ async def document(request: Request, conversation_id: str, document_id: str):
             or result.get("conversation_id") != source or not ocr_text_ready(result)):
         raise APIError(404, "document_not_ready", "Verified OCR is unavailable.")
     metadata = metadata_fields(result) if result.get("metadata_status") == "completed" else {}
-    return JSONResponse({**document_diagnostics(document_id, result), "text": ocr_text(result),
+    return JSONResponse({**document_diagnostics(document_id, result, tenant=auth.actor.get().tenant_id), "text": ocr_text(result),
                          "metadata": metadata}, headers=CACHE)

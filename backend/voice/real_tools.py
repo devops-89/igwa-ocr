@@ -1,5 +1,6 @@
 """Authorized, bounded voice reads from the IGWA repositories and services."""
 
+from backend.tenancy import actor, read_scope, tenant_id
 from datetime import datetime, timezone
 import re
 from typing import Literal
@@ -155,8 +156,8 @@ def case_record(owner, case_id, requested):
         if doc and "summary" in requested and not text_value(doc.get("summary")):
             diary = db["case_diaries"].find_one({
                 "$or": [{"caseId": {"$in": [case_id, ObjectId(case_id)]}},
-                        {"case": {"$in": [case_id, ObjectId(case_id)]}}],
-                "deletedAt": None, "diaryNo": {"$in": [1, "1", "01"]},
+                        {"caseId": None, "case": {"$in": [case_id, ObjectId(case_id)]}}],
+                **read_scope(owner), "deletedAt": None, "diaryNo": {"$in": [1, "1", "01"]},
             }, {"summary": 1}, sort=[("_id", 1)])
             if diary:
                 doc["summary"] = diary.get("summary")
@@ -194,11 +195,11 @@ def evidence_progress_ids(owner, case_id, diary_id):
         if not db["cases"].find_one({"_id": ObjectId(case_id), **_case_filter(owner)}, {"_id": 1}):
             raise APIError(404, "resource_not_found", "Case not found.")
         if not db["case_diaries"].find_one(
-            {"_id": ObjectId(diary_id), "caseId": case_id, "deletedAt": None}, {"_id": 1},
+            {"_id": ObjectId(diary_id), "caseId": case_id, **read_scope(owner), "deletedAt": None}, {"_id": 1},
         ):
             raise APIError(404, "resource_not_found", "Diary not found.")
         return {str(oid) for oid in db["case_diary_entries"].distinct("_id", {
-            "caseDiaryId": diary_id, "deletedAt": None, "evidenceUpload": True,
+            "caseId": case_id, "caseDiaryId": diary_id, **read_scope(owner), "deletedAt": None, "evidenceUpload": True,
         })}
 
 
@@ -207,7 +208,7 @@ def conversation_ocr_ids(user, conversation_id):
         repo = history_service._repo()
         conversation = history_service.resolve_conversation(repo, user, conversation_id)
         values = repo.messages.distinct("references.ocr_document_id", {
-            "user_id": user.user_id, "conversation_id": conversation["_id"],
+            **read_scope(user.user_id), "user_id": user.user_id, "conversation_id": conversation["_id"],
             "source": "ocr", "type": "ocr_result", "status": "completed",
         })
     return {document_id for value in values if (document_id := canonical_uuid(value))}
@@ -221,7 +222,7 @@ def attached_ocr_records(owner, conversation_id, document_ids, *, include_conten
         projection["ocr_data.full_text"] = 1
     with db_errors():
         records = list(get_ocr_db().ocr_documents.find(
-            {"user_id": owner, "conversation_id": conversation_id,
+            {**read_scope(owner), "user_id": owner, "conversation_id": conversation_id,
              "document_id": {"$in": list(document_ids)}, "deleted_at": None},
             projection,
         ))
@@ -236,12 +237,14 @@ class RealReads:
         self.settings = settings
         self.token = token
         self.owner = owner
+        self.identity = actor.get(None)
         self.conversation_id = conversation_id
         self.session = session
 
     async def authorize(self):
         user = await run_in_threadpool(verify_access_token, self.token)
-        if user.user_id != self.owner:
+        if (user.user_id != self.owner or self.identity is None
+                or user.tenant_id != self.identity.tenant_id or user.tenant_id != tenant_id()):
             raise APIError(401, "invalid_token", "The access token is invalid.")
         await run_in_threadpool(transcript_service.open_conversation, user, self.conversation_id)
         return user
@@ -322,6 +325,13 @@ class RealReads:
         document_id = canonical_uuid(document_id)
         if not document_id:
             return None
+        from backend.voice.fir_catalog import owned_record
+        try:
+            record = await run_in_threadpool(owned_record, self.owner, document_id)
+        except APIError as exc:
+            if exc.status_code != 404:
+                raise
+            raise APIError(404, "resource_not_found", "OCR document not found.") from None
         # OCR assigns job_id=document_id on upload. Metadata-only reads avoid
         # transferring the original document text across services.
         suffix = "" if excerpt else "/metadata"
@@ -331,7 +341,7 @@ class RealReads:
         else:
             result = await api_client.request("GET", self.settings.ocr_api_base_url, path, self.token, timeout=timeout)
         key = "document_id" if excerpt else "job_id"
-        if result.get(key) != document_id or (
+        if result.get(key) != document_id or result.get("conversation_id") != record.get("conversation_id") or (
             not linked and result.get("conversation_id") != self.conversation_id
         ):
             raise APIError(404, "resource_not_found", "OCR document not found.")
@@ -341,7 +351,7 @@ class RealReads:
         doc = await run_in_threadpool(case_record, user.user_id, case_id, requested)
         document_id = canonical_uuid(doc.get("firDocument"))
         if self.session:
-            self.session.ocr_document_id = document_id
+            self.session.ocr_document_id = None
         source = {key: doc.get(field) for key, field in CASE_FIELDS.items()}
         source["fir_date"] = date_value(source["fir_date"] or doc.get("fIRDate"))
         source["incident_date"] = date_value(source["incident_date"])
@@ -365,6 +375,8 @@ class RealReads:
                     raise
                 ocr = None
             if ocr:
+                if self.session:
+                    self.session.ocr_document_id = document_id
                 forward_read(ocr)
                 metadata = ocr.get("metadata") or {}
                 if "case_number" in requested and (number := text_value(metadata.get("case_number"))):
@@ -406,9 +418,10 @@ class RealReads:
             linked_id = canonical_uuid(doc.get("firDocument"))
         document_id = explicit or linked_id
         linked = bool(linked_id and canonical_uuid(document_id) == linked_id)
-        if self.session and linked:
+        result = await self.ocr_fields(document_id, args, linked=linked)
+        if self.session and linked and result.get("ok"):
             self.session.ocr_document_id = linked_id
-        return await self.ocr_fields(document_id, args, linked=linked)
+        return result
 
     async def ocr_fields(self, document_id, args, *, linked=False, result=None):
         query = args.get("excerpt_query", "")

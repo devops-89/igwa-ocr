@@ -28,9 +28,9 @@ DOCUMENT = "a55ce045-74b6-4da2-b60d-c90ef25ed730"
 def test_context_revalidates_saved_diary_and_pdf_version(browser, mongo, monkeypatch):
     client, _ = browser
     owner = str(client.users["alice"])
-    case = str(mongo.cases.insert_one({"createdById": owner}).inserted_id)
+    case = str(mongo.cases.insert_one({"tenantId": "br", "createdById": owner}).inserted_id)
     diary_id = str(ObjectId())
-    user = dashboard.auth.AuthenticatedUser(owner)
+    user = dashboard.auth.AuthenticatedUser(owner, "bihar", "br")
     from backend.voice.transcript_service import open_conversation
 
     conversation = open_conversation(user, None)
@@ -197,6 +197,9 @@ def test_upload_forwards_real_contract_and_waits_for_ocr_events(browser, monkeyp
             assert b'name="file"; filename="test.pdf"' in multipart and pdf in multipart
         else:
             assert request.url.path == f"/python/ocr/{active_document}"
+        if request.method == "POST":
+            mongo.ocr_documents.insert_one({"tenantId": "br", "user_id": str(client.users["alice"]),
+                                             "conversation_id": cid, "document_id": active_document})
         return httpx.Response(200, json={**result, "document_id": active_document, "conversation_id": cid})
 
     make_client = httpx.AsyncClient
@@ -261,7 +264,7 @@ def test_diary_confirmation_contract(browser, mongo, monkeypatch, server_writes,
     monkeypatch.setenv("VOICE_ENABLE_REAL_READ_TOOLS", "true")
     monkeypatch.setenv("VOICE_ENABLE_WORKFLOW_WRITES", str(server_writes))
     get_settings.cache_clear()
-    case = str(mongo.cases.insert_one({"createdById": str(client.users["alice"])}).inserted_id)
+    case = str(mongo.cases.insert_one({"tenantId": "br", "createdById": str(client.users["alice"])}).inserted_id)
     diary = str(ObjectId())
     submitted = []
 

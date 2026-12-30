@@ -253,6 +253,8 @@ def test_native_fir_upload_lifecycle(voice, monkeypatch, mongo, outcome, code, l
         socket.send_json({"type": "session.start", "language": language})
         started = expect(socket, "session.started")
         cid = started["conversation_id"]
+        mongo.ocr_documents.insert_one({"tenantId": "br", "user_id": str(client.users["alice"]),
+                                         "conversation_id": cid, "document_id": document_id})
         assert expect(socket, "upload_required")["conversation_id"] == cid
         assert native_response_sent.wait(2)
         assert [(item.id, item.name, item.response) for item in responses] == [

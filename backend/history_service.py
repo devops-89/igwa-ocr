@@ -21,6 +21,7 @@ from backend import service as base_service
 from backend.config import get_settings
 from backend.db import db_errors, get_db
 from backend.auth import AuthenticatedUser
+from backend.tenancy import tenant_id
 from backend.guardrails import GUARDRAIL_REFUSAL_MESSAGE, is_degenerate_output, is_police_investigation_query
 from backend.history_context import (
     DEFAULT_TITLE,
@@ -232,6 +233,8 @@ def resolve_conversation(
     request_id: str | None = None, case_id: str | None = None, document_id: str | None = None,
 ) -> dict[str, Any]:
     """Resolve an owned conversation for chat or a trusted module operation."""
+    if user.tenant_id != tenant_id():
+        raise _not_found()
     if conversation_id is None:
         return create_conversation(repo, user, request_id=request_id, case_id=case_id, document_id=document_id)
 

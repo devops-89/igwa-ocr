@@ -98,20 +98,22 @@ def test_authorized_case_fields_and_progress(voice, mongo, monkeypatch):
     client, _ = voice
     owner = str(client.users["alice"])
     stranger = str(client.users["bob"])
-    case = str(mongo.cases.insert_one({
+    case = str(mongo.cases.insert_one({"tenantId": "br",
         "createdById": owner, "firNumber": "286/2026", "title": {"hi": "Test case"},
         "legalSections": {"hi": ["BNS 303"]}, "firDocument": "85e30739-3d30-44d4-bd3a-78794f451daa",
         "rawFirMetadata": {"complainant": {"name": "Test complainant"}},
     }).inserted_id)
-    another = str(mongo.cases.insert_one({"createdById": owner}).inserted_id)
-    inaccessible = str(mongo.cases.insert_one({"createdById": stranger}).inserted_id)
-    first_diary = str(mongo.case_diaries.insert_one({"caseId": case, "diaryNo": 1}).inserted_id)
-    last_diary = str(mongo.case_diaries.insert_one({"caseId": case, "diaryNo": 2}).inserted_id)
-    evidence = str(mongo.case_diary_entries.insert_one({
-        "caseDiaryId": first_diary, "evidenceUpload": True,
+    another = str(mongo.cases.insert_one({"tenantId": "br", "createdById": owner}).inserted_id)
+    inaccessible = str(mongo.cases.insert_one({"tenantId": "br", "createdById": stranger}).inserted_id)
+    first_diary = str(mongo.case_diaries.insert_one({"tenantId": "br", "caseId": case, "diaryNo": 1}).inserted_id)
+    last_diary = str(mongo.case_diaries.insert_one({"tenantId": "br", "caseId": case, "diaryNo": 2}).inserted_id)
+    evidence = str(mongo.case_diary_entries.insert_one({"tenantId": "br",
+        "caseId": case, "caseDiaryId": first_diary, "evidenceUpload": True,
     }).inserted_id)
     token = make_token(client.users["alice"], tokenVersion=3)
-    cid = str(transcript_service.open_conversation(AuthenticatedUser(owner), None)["_id"])
+    cid = str(transcript_service.open_conversation(AuthenticatedUser(owner, "bihar", "br"), None)["_id"])
+    mongo.ocr_documents.insert_one({"tenantId": "br", "user_id": owner, "conversation_id": cid,
+                                     "document_id": "85e30739-3d30-44d4-bd3a-78794f451daa"})
     listing = [dict(id=case, title="Test case"), dict(id=another)]
     calls = []
 
@@ -128,7 +130,7 @@ def test_authorized_case_fields_and_progress(voice, mongo, monkeypatch):
             return {
                 "document_id": path.removesuffix("/metadata").rsplit("/", 1)[-1],
                 "job_id": path.removesuffix("/metadata").rsplit("/", 1)[-1],
-                "conversation_id": str(ObjectId()),
+                "conversation_id": cid,
                 "metadata": {"case_number": "C-2026", "complainant_name": "Test complainant"},
                 "ocr_data": {"full_text": "preamble " * 200 + "registration mark " + "following " * 100},
             }

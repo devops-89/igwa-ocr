@@ -15,6 +15,50 @@ from backend.voice.logger import log
 _MAX_RESPONSE_BYTES = 2_000_000
 
 
+def _error_payload(payload):
+    """Extract only a small public error code; never forward upstream text/details."""
+    try:
+        value = json.loads(payload)
+    except (ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    detail = value.get("detail")
+    if isinstance(detail, dict):
+        code = detail.get("code")
+        return code if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", code) else None
+    return None
+
+
+async def _downstream_error(response):
+    status = response.status_code
+    payload = bytearray()
+    async for chunk in response.aiter_bytes(chunk_size=4096):
+        payload.extend(chunk)
+        if len(payload) > 32768:
+            payload.clear()
+            break
+    return classify_downstream_error(status, payload)
+
+
+def classify_downstream_error(status, payload=b""):
+    code = _error_payload(payload) if payload else None
+    if status == 401:
+        return APIError(401, code if code in {"token_expired", "invalid_token"} else "authentication_failed",
+                        "The Diary service rejected the access token.")
+    if status == 403:
+        if code == "tenant_disabled":
+            return APIError(403, "tenant_disabled", "The Diary service is not enabled for this state.")
+        return APIError(403, "permission_denied", "The Diary service denied this operation.")
+    if status == 404:
+        return APIError(404, "resource_not_found", "The requested Diary resource was not found.")
+    if status == 422:
+        return APIError(422, "validation_failed", "The Diary service rejected the request.")
+    if status in (500, 502, 503):
+        return APIError(503, "diary_service_unavailable", "The Diary service is temporarily unavailable.")
+    return APIError(503, "diary_service_unavailable", "The Diary service is temporarily unavailable.")
+
+
 tool_context = ContextVar("voice_tool_context", default=None)
 
 
@@ -43,6 +87,8 @@ async def request(method, base_url, path, token, *, params=None, body=None, time
             result = await _request(method, base_url, path, token, params, body, timeout, record_status, api_key)
         success = True
         return result
+    except httpx.TransportError as exc:
+        raise APIError(503, "service_connectivity_failure", "The Diary service could not be reached.") from exc
     finally:
         if context := tool_context.get():
             session_id, request_id, name, call_id = context
@@ -72,10 +118,10 @@ async def _request(method, base_url, path, token, params, body, timeout, record_
             headers=headers,
         ) as response:
             record_status(response.status_code)
-            if response.status_code in (401, 403, 404):
-                raise APIError(404, "resource_not_found", "The requested resource is unavailable.")
             if response.status_code == 409:
                 raise APIError(409, "workflow_conflict", "The selected conversation or case has changed.")
+            if response.status_code >= 400:
+                raise await _downstream_error(response)
             response.raise_for_status()
             payload = bytearray()
             async for chunk in response.aiter_bytes(chunk_size=65536):
