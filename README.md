@@ -487,7 +487,8 @@ authenticated socket, and PCM and transcription frames keep their existing shape
 | Client ? OCR | HTTP multipart POST | Send `file` and the current `conversation_id` to `/python/ocr/upload` using the user's authentication. |
 | Client ? server | `fir.upload.request` | Optionally request the FIR upload event directly on an authenticated voice socket. |
 | Client ? server | `upload_completed` | Send only `type` and the returned `document_id`. The server retrieves and validates the saved OCR result. |
-| Client ? server | `upload_failed` | `reason` is `unsupported_file`, `upload_error`, or `cancelled`. |
+| Client ? server | `upload_failed` | `reason` is `unsupported_file`, `upload_error`, `cancelled`, or `conversation_conflict` for HTTP 409 from FIR upload. |
+| Client to server | `conversation_conflict` | Standalone equivalent of the conflict failure. Only a pending FIR upload is consumed, before verification. The server sends a non-retryable `error` with code `CONVERSATION_CONFLICT` and informs Gemini Live. Continue speaking on the same socket. |
 | Server ? client | `upload_completed`, `ocr_processing`, `ocr_completed` | Carry `document_id`, `ocr_status`, `metadata_status`, `page_count`, and `text_char_count`. `ocr_completed` also carries `status` and `ready`. |
 | Server ? client | `tool_started`, `tool_completed` | Carry `tool`. Completion includes `ok` and optional `code`. A prepared write has code `CONFIRMATION_REQUIRED`. |
 | Server ? client | `case_selection_required` | Display the verified `cases` and ask the user which case to select. |

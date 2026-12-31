@@ -19,7 +19,7 @@ class Start(Control):
 
 class Simple(Control):
     type: Literal["microphone.mute", "microphone.unmute", "audio.stream_end",
-                  "session.end", "fir.simulate", "fir.upload.request"]
+                  "session.end", "fir.simulate", "fir.upload.request", "conversation_conflict"]
 
 
 DocumentId = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")]
@@ -68,7 +68,7 @@ class UploadCompleted(Control):
 
 class UploadFailed(Control):
     type: Literal["upload_failed"]
-    reason: Literal["unsupported_file", "upload_error", "cancelled"]
+    reason: Literal["unsupported_file", "upload_error", "cancelled", "conversation_conflict"]
 
 EvidenceRequestId = Annotated[str, Field(pattern=r"^[0-9a-fA-F-]{36}$")]
 

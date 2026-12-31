@@ -259,6 +259,10 @@ async def run_workflow(ws, events, token, conversation_id, fir_pdf, confirm_writ
                             files={"file": (fir_pdf.name, pdf, "application/pdf")},
                         )
             debug_event(debug, "upload_http_response", status=response.status_code)
+            if response.status_code == 409:
+                fir_pdf = None
+                await ws.send('{"type":"upload_failed","reason":"conversation_conflict"}')
+                continue
             response.raise_for_status()
             result = response.json()
             if (not isinstance(result, dict) or result.get("success") is not True

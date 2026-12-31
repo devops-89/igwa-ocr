@@ -299,11 +299,11 @@ class Bridge:
                           retryable=False)
             elif self.orchestrator and (
                 isinstance(control, (Confirmation, ApplicationProvided, EvidenceCompleted, EvidenceFailed, UploadCompleted, UploadFailed))
-                or control.type == "fir.upload.request"
+                or control.type in ("fir.upload.request", "conversation_conflict")
             ):
                 self.session.activity = monotonic()
                 try:
-                    queue = self.upload_controls if isinstance(control, (UploadCompleted, UploadFailed)) or control.type == "fir.upload.request" else self.workflow_controls
+                    queue = self.upload_controls if isinstance(control, (UploadCompleted, UploadFailed)) or control.type in ("fir.upload.request", "conversation_conflict") else self.workflow_controls
                     queue.put_nowait(control)
                 except asyncio.QueueFull:
                     self.emit("error", code="WORKFLOW_BUSY", message="The voice workflow is busy.", retryable=True)
@@ -438,6 +438,14 @@ class Bridge:
                 except APIError as exc:
                     self.emit("error", code=exc.detail["code"].upper(),
                               message="The FIR upload is unavailable.", retryable=False)
+                    continue
+                if control.type == "conversation_conflict" or (
+                    isinstance(control, UploadFailed) and control.reason == "conversation_conflict"
+                ):
+                    # A 409 precedes upload_completed. Never cancel active verification.
+                    if self.orchestrator.upload_requested and self.orchestrator.upload_deadline is not None:
+                        self.fail_upload("CONVERSATION_CONFLICT",
+                                         "This FIR cannot be added to this conversation. You can continue here or start a new conversation for it.")
                     continue
                 if isinstance(control, UploadFailed):
                     if not self.orchestrator.upload_requested:

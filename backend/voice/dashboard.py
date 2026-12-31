@@ -386,6 +386,8 @@ async def upload(request: Request, conversation_id: str):
         await race(forward(), disconnected())
     except ClientDisconnect:
         return JSONResponse({}, status_code=499, headers=CACHE)
+    if response.status_code == 409:
+        raise APIError(409, "conversation_conflict", "This FIR cannot be added to this conversation.")
     result = json_result(response)
     document_id = canonical_uuid(result.get("document_id"))
     if result.get("success") is not True or result.get("conversation_id") != conversation_id or not document_id:

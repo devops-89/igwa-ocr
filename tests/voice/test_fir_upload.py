@@ -20,7 +20,7 @@ from tests.voice.test_voice_routes import LIVE, receive_until, voice
 from tests.voice.test_workflow import flow
 
 
-@pytest.mark.parametrize("matching_conversation", [True, False])
+@pytest.mark.parametrize("matching_conversation", [True, False, None])
 def test_terminal_upload_posts_exact_pdf_and_checks_response(tmp_path, monkeypatch, capsys, matching_conversation):
     pdf = tmp_path / "approved.pdf"
     contents = b"%PDF-1.7\nsensitive fixture bytes"
@@ -38,6 +38,8 @@ def test_terminal_upload_posts_exact_pdf_and_checks_response(tmp_path, monkeypat
         assert b'name="conversation_id"\r\n\r\n' + cid.encode() in multipart
         assert b'name="file"; filename="approved.pdf"' in multipart
         assert contents in multipart
+        if matching_conversation is None:
+            return httpx.Response(409)
         return httpx.Response(200, json={"success": True, "document_id": doc,
                                        "conversation_id": cid if matching_conversation else "unrelated"})
 
@@ -58,7 +60,9 @@ def test_terminal_upload_posts_exact_pdf_and_checks_response(tmp_path, monkeypat
         ))
         try:
             event = await asyncio.wait_for(sent.get(), 2)
-            if matching_conversation:
+            if matching_conversation is None:
+                assert event == {"type": "upload_failed", "reason": "conversation_conflict"}
+            elif matching_conversation:
                 assert event == {"type": "upload_completed", "document_id": doc}
             else:
                 assert event == {"type": "upload_failed", "reason": "upload_error"}
@@ -69,7 +73,7 @@ def test_terminal_upload_posts_exact_pdf_and_checks_response(tmp_path, monkeypat
     asyncio.run(verify())
     output = capsys.readouterr().out
     assert requests == ["/python/ocr/upload"]
-    assert "approved.pdf" in output and "upload_started" in output and '"status": 200' in output
+    assert "approved.pdf" in output and "upload_started" in output and ('"status": 409' if matching_conversation is None else '"status": 200') in output
     assert token not in output and "sensitive fixture" not in output
 
 
@@ -151,6 +155,7 @@ def test_cancelled_native_call_is_removed_before_provider_write():
 
 @pytest.mark.parametrize("language", ["auto", "bho", "bn"])
 @pytest.mark.parametrize(("outcome", "code"), [
+    ("conflict", "CONVERSATION_CONFLICT"), ("standalone", "CONVERSATION_CONFLICT"),
     ("ready", "READY"), ("bad_ocr", "OCR_FAILED"), ("http_failure", "UPLOAD_ERROR"),
     ("cancel_picker", "CANCELLED"), ("cancel_processing", "CANCELLED"),
     ("ocr_timeout", "OCR_TIMEOUT"), ("picker_timeout", "FIR_UPLOAD_TIMEOUT"),
@@ -275,6 +280,11 @@ def test_native_fir_upload_lifecycle(voice, monkeypatch, mongo, outcome, code, l
             expect(socket, "assistant.interrupted")
             assert expect(socket, "transcript.assistant")["text"] == "Conversation continues."
             allow_metadata.set()
+        if code == "CONVERSATION_CONFLICT":
+            conflict = ({"type": "conversation_conflict"} if outcome == "standalone" else
+                        {"type": "upload_failed", "reason": "conversation_conflict"})
+            socket.send_json(conflict)
+            socket.send_json(conflict)
         if outcome in ("cancel_picker", "cancel_processing", "http_failure"):
             socket.send_json({"type": "upload_failed",
                               "reason": "upload_error" if outcome == "http_failure" else "cancelled"})
@@ -293,6 +303,7 @@ def test_native_fir_upload_lifecycle(voice, monkeypatch, mongo, outcome, code, l
 
         socket.send_bytes(chunk)
         assert expect(socket, "transcript.assistant")["text"] == "Conversation continues."
+        assert len(cues) == 1
         socket.send_json({"type": "session.end"})
         while socket.receive()["type"] != "websocket.close":
             pass

@@ -488,7 +488,14 @@ async function startUpload(s) {
     controls();
   } catch (error) {
     if (session !== s || s.ending || s.uploadAbort !== upload) return;
-    send(s, 'upload_failed', { reason: 'upload_error' });
+    if (error.code === 'conversation_conflict') {
+      s.lastFile = null;
+      el('file').value = '';
+      put('file-info', 'Choose a PDF up to 20 MiB.');
+      send(s, 'upload_failed', { reason: 'conversation_conflict' });
+    } else {
+      send(s, 'upload_failed', { reason: 'upload_error' });
+    }
     resetUpload(s, 'Upload failed. ' + error.message);
   }
 }

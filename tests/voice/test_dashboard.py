@@ -166,7 +166,8 @@ def test_voice_bridge_cleanup_and_history_ownership(browser, monkeypatch, gracef
     assert client.get(BASE + f"/history/{cid}/messages", headers=client.bob).status_code == 404
 
 
-def test_upload_forwards_real_contract_and_waits_for_ocr_events(browser, monkeypatch, mongo):
+@pytest.mark.parametrize("conflict", [False, True])
+def test_upload_forwards_real_contract_and_waits_for_ocr_events(browser, monkeypatch, mongo, conflict):
     client, _ = browser
     monkeypatch.setenv("VOICE_ENABLE_REAL_READ_TOOLS", "true")
     get_settings.cache_clear()
@@ -195,6 +196,8 @@ def test_upload_forwards_real_contract_and_waits_for_ocr_events(browser, monkeyp
             multipart = await request.aread()
             assert b'name="conversation_id"\r\n\r\n' + cid.encode() in multipart
             assert b'name="file"; filename="test.pdf"' in multipart and pdf in multipart
+            if conflict:
+                return httpx.Response(409, json={"detail": "private upstream detail"})
         else:
             assert request.url.path == f"/python/ocr/{active_document}"
         if request.method == "POST":
@@ -223,6 +226,11 @@ def test_upload_forwards_real_contract_and_waits_for_ocr_events(browser, monkeyp
         assert client.post(path, headers={**headers, **client.bob}, content=pdf).status_code == 404
         assert client.post(path, headers=headers, content=b"invalid").status_code == 400
         response = client.post(path, headers=headers, content=pdf)
+        if conflict:
+            assert response.status_code == 409
+            assert response.json()["code"] == "conversation_conflict"
+            assert "private upstream detail" not in response.text
+            return
         assert response.status_code == 200, response.text
         assert response.json() == {"document_id": DOCUMENT}
         assert client.get(path + "/" + DOCUMENT, headers=client.alice).status_code == 404
